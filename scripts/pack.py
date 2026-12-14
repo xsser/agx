@@ -25,6 +25,7 @@ BIN_DIR = REPO_ROOT / "bin"
 FIXED_ZIP_DT = (2026, 1, 1, 0, 0, 0)
 MODULES = (
     "__main__.py",
+    "account_pool.py",
     "agx_cli.py",
     "chrome_cookie.py",
     "interactive_support.py",

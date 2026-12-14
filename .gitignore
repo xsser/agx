@@ -3,6 +3,9 @@ cookie.txt
 cookie.txt.*
 !cookie.txt.example
 *.cookie
+accounts.json
+.accounts.lock
+accounts/
 session_state.json
 session_state.json.*
 .session_state.lock
