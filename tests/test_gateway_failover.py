@@ -339,6 +339,44 @@ class GatewayFailoverTests(unittest.TestCase):
         self.assertIn("VERTEX_SSE_OK", raw.decode("utf-8"))
         self.assertEqual(seen, ["acc2", "acc1"])
 
+    def test_pro_model_skips_plus_account_and_models_endpoint_merges_pool(self) -> None:
+        plus_models = [
+            {"id": "8c46e95b1a07cecc", "mode_category": "MODE_CATEGORY_FLASH_LITE", "title": "Auto"},
+            {"id": "56fdd199312815e2", "mode_category": "MODE_CATEGORY_FAST", "title": "4 Hydrogen"},
+        ]
+        pro_models = plus_models + [
+            {"id": "e6fa609c3fa255c0", "mode_category": "MODE_CATEGORY_PRO", "title": "Neon"},
+        ]
+        for nm, au, mods in (("acc1", "0", plus_models), ("acc2", "1", pro_models)):
+            d = ap.get_account_dir(nm, self.base_dir)
+            (d / "session_state.json").write_text(
+                json.dumps({"logged_in": True, "email": f"{nm}@example.com", "authuser": au, "available_models": mods}),
+                encoding="utf-8",
+            )
+
+        st_m, raw_m = self._get("/v1/models")
+        self.assertEqual(st_m, 200)
+        ids = {item["id"] for item in raw_m.get("data", [])}
+        self.assertIn("gemini-4-neon-xhigh", ids)
+
+        seen: list[str] = []
+
+        def fake_stream(prompt: str, state: dict[str, Any], cookie_str: str, **kwargs: Any) -> dict[str, Any]:
+            seen.append(str(state.get("_account_name") or ""))
+            return {
+                "ok": True,
+                "http_status": "200",
+                "summary": {"text": "PRO_ONLY_OK", "thoughts": [], "phases": ["COMPLETED"], "responseId": "r1"},
+            }
+
+        with mock.patch.object(ga, "stream_gemini_turn", side_effect=fake_stream):
+            st, raw = self._post(
+                "/v1/chat/completions",
+                {"model": "gemini-4-neon-xhigh", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+            )
+        self.assertEqual(st, 200)
+        self.assertEqual(seen, ["acc2"])
+
 
 if __name__ == "__main__":
     unittest.main()

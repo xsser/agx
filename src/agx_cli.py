@@ -5932,6 +5932,8 @@ def stream_gemini_turn_with_failover(
     import account_pool as ap
 
     candidates = ap.iter_candidate_accounts(preferred=preferred_account)
+    if candidates and model:
+        candidates = ap.filter_candidates_for_model(candidates, model)
     if not candidates:
         eff_attachments = list(attachments or [])
         eff_cookie = cookie_str
@@ -7203,6 +7205,9 @@ def cmd_chat(args: argparse.Namespace) -> int:
     cur_images: list[dict[str, Any]] = list(image_files)
     while True:
         candidates = ap.iter_candidate_accounts()
+        eff_chat_model = str(getattr(args, "model", None) or defaults.get("model") or "")
+        if candidates and eff_chat_model:
+            candidates = ap.filter_candidates_for_model(candidates, eff_chat_model)
         attempts: list[tuple[str, dict[str, Any], str]] = []
         if candidates:
             for cand in candidates:
@@ -7679,6 +7684,8 @@ class ReplSession:
             allow_unauth=self.allow_unauth,
         )
         candidates = ap.iter_candidate_accounts()
+        if candidates and self.model:
+            candidates = ap.filter_candidates_for_model(candidates, self.model)
         attempts: list[tuple[str, dict[str, Any], str]] = []
         if candidates:
             for cand in candidates:

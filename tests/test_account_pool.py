@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -147,6 +148,45 @@ class AccountPoolTests(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
+
+    def test_filter_candidates_for_model_and_merge_models(self) -> None:
+        plus_models = [
+            {"id": "8c46e95b1a07cecc", "mode_category": "MODE_CATEGORY_FLASH_LITE", "title": "Auto"},
+            {"id": "56fdd199312815e2", "mode_category": "MODE_CATEGORY_FAST", "title": "4 Hydrogen"},
+        ]
+        pro_models = plus_models + [
+            {"id": "e6fa609c3fa255c0", "mode_category": "MODE_CATEGORY_PRO", "title": "Neon"},
+        ]
+        for nm, ck, st in (
+            ("plus_acc", "__Secure-1PSID=c0; SAPISID=s0", {"logged_in": True, "available_models": plus_models}),
+            ("pro_acc1", "__Secure-1PSID=c1; SAPISID=s1", {"logged_in": True, "available_models": pro_models}),
+            ("pro_acc2", "__Secure-1PSID=c2; SAPISID=s2", {"logged_in": True, "available_models": pro_models}),
+        ):
+            d = ap.get_account_dir(nm, self.base_dir)
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "cookie.txt").write_text(ck + "\n", encoding="utf-8")
+            (d / "session_state.json").write_text(json.dumps(st), encoding="utf-8")
+        ap.save_pool_config(
+            {
+                "active": "plus_acc",
+                "accounts": [
+                    {"name": "plus_acc", "enabled": True},
+                    {"name": "pro_acc1", "enabled": True},
+                    {"name": "pro_acc2", "enabled": True},
+                ],
+            },
+            self.base_dir,
+        )
+        cands = ap.iter_candidate_accounts(base_dir=self.base_dir)
+        pro_only = ap.filter_candidates_for_model(cands, "gemini-4-neon-xhigh", base_dir=self.base_dir)
+        self.assertEqual([c["name"] for c in pro_only], ["pro_acc1", "pro_acc2"])
+        fast_all = ap.filter_candidates_for_model(cands, "gemini-4-hydrogen", base_dir=self.base_dir)
+        self.assertEqual([c["name"] for c in fast_all], ["plus_acc", "pro_acc1", "pro_acc2"])
+        ultra_fallback = ap.filter_candidates_for_model(cands, "gemini-4-carbon", base_dir=self.base_dir)
+        self.assertEqual([c["name"] for c in ultra_fallback], ["plus_acc", "pro_acc1", "pro_acc2"])
+        merged = ap.merge_pool_available_models({"logged_in": True, "available_models": plus_models}, base_dir=self.base_dir)
+        cats = {m.get("mode_category") for m in merged["available_models"]}
+        self.assertIn("MODE_CATEGORY_PRO", cats)
 
 
 if __name__ == "__main__":

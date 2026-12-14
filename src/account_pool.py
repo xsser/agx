@@ -264,6 +264,150 @@ def iter_candidate_accounts(
     return [item[2] for item in cooled]
 
 
+_MODEL_CATEGORY_ALIASES: dict[str, str] = {
+    "ultra": "MODE_CATEGORY_ULTRA",
+    "carbon": "MODE_CATEGORY_ULTRA",
+    "4-carbon": "MODE_CATEGORY_ULTRA",
+    "gemini-4-carbon": "MODE_CATEGORY_ULTRA",
+    "gemini-ultra": "MODE_CATEGORY_ULTRA",
+    "gemini-deep-think": "MODE_CATEGORY_ULTRA",
+    "pro": "MODE_CATEGORY_PRO",
+    "neon": "MODE_CATEGORY_PRO",
+    "4-neon": "MODE_CATEGORY_PRO",
+    "gemini-4-neon": "MODE_CATEGORY_PRO",
+    "gemini-pro": "MODE_CATEGORY_PRO",
+    "gemini-2.5-pro": "MODE_CATEGORY_PRO",
+    "gemini-2.5-pro-preview": "MODE_CATEGORY_PRO",
+    "gemini-3-pro": "MODE_CATEGORY_PRO",
+    "gemini-3-pro-preview": "MODE_CATEGORY_PRO",
+    "thinking": "MODE_CATEGORY_THINKING",
+    "gemini-thinking": "MODE_CATEGORY_THINKING",
+    "fast-dynamic": "MODE_CATEGORY_FAST_DYNAMIC_THINKING",
+    "flash-plus": "MODE_CATEGORY_FLASH_PLUS",
+    "gemini-flash-plus": "MODE_CATEGORY_FLASH_PLUS",
+    "fast": "MODE_CATEGORY_FAST",
+    "hydrogen": "MODE_CATEGORY_FAST",
+    "4-hydrogen": "MODE_CATEGORY_FAST",
+    "gemini-4-hydrogen": "MODE_CATEGORY_FAST",
+    "gemini-flash": "MODE_CATEGORY_FAST",
+    "gemini-2.5-flash": "MODE_CATEGORY_FAST",
+    "gemini-2.5-flash-preview": "MODE_CATEGORY_FAST",
+    "gemini-3-flash": "MODE_CATEGORY_FAST",
+    "gemini-3-flash-preview": "MODE_CATEGORY_FAST",
+    "flash-lite": "MODE_CATEGORY_FLASH_LITE",
+    "gemini-flash-lite": "MODE_CATEGORY_FLASH_LITE",
+    "gemini-2.5-flash-lite": "MODE_CATEGORY_FLASH_LITE",
+}
+
+_EFFORT_SUFFIXES = (
+    "-deep-think",
+    "-xhigh",
+    "-max",
+    "-extended",
+    "-high",
+    "-medium",
+    "-minimal",
+    "-standard",
+    "-low",
+)
+
+
+def account_supports_model(state: dict[str, Any], raw_model: str) -> bool:
+    avail = state.get("available_models")
+    if not isinstance(avail, list) or not avail:
+        return True
+    cleaned = str(raw_model or "").strip()
+    if "/models/" in cleaned:
+        cleaned = cleaned.rsplit("/models/", 1)[1]
+    elif cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    low = re.sub(r"[\s_]+", "-", cleaned.lower()).strip("-")
+    if not low or low in ("auto", "auto-best", "best", "gemini-auto"):
+        return True
+    for suf in _EFFORT_SUFFIXES:
+        if low.endswith(suf) and len(low) > len(suf):
+            low = low[: len(low) - len(suf)]
+            break
+    if low in ("auto", "auto-best", "best", "gemini-auto"):
+        return True
+
+    target_cat = _MODEL_CATEGORY_ALIASES.get(low)
+    if not target_cat and low.startswith("gemini-"):
+        target_cat = _MODEL_CATEGORY_ALIASES.get(low.removeprefix("gemini-"))
+    if target_cat:
+        return any(
+            isinstance(m, dict) and str(m.get("mode_category") or "").strip() == target_cat
+            for m in avail
+        )
+
+    for m in avail:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "").strip().lower()
+        title_slug = re.sub(r"[^a-z0-9]+", "-", str(m.get("title") or "").strip().lower()).strip("-")
+        if low == mid or (title_slug and low in (title_slug, f"gemini-{title_slug}")):
+            return True
+    return True
+
+
+def filter_candidates_for_model(
+    candidates: list[dict[str, Any]],
+    raw_model: str,
+    base_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    if not candidates or not str(raw_model or "").strip():
+        return candidates
+    capable: list[dict[str, Any]] = []
+    for cand in candidates:
+        _, st = load_account_auth(str(cand["name"]), base_dir=base_dir)
+        if account_supports_model(st, raw_model):
+            capable.append(cand)
+    return capable if capable else candidates
+
+
+def merge_pool_available_models(
+    base_state: dict[str, Any],
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    cfg = load_pool_config(base_dir)
+    enabled = [
+        a for a in (cfg.get("accounts") or [])
+        if isinstance(a, dict) and a.get("enabled", True) and str(a.get("name") or "").strip()
+    ]
+    if not enabled:
+        return base_state
+
+    active_name = str(cfg.get("active") or "").strip()
+    ordered = sorted(enabled, key=lambda a: (0 if a["name"] == active_name else 1))
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    any_logged_in = bool(base_state.get("logged_in"))
+
+    def _ingest(st: dict[str, Any]) -> None:
+        nonlocal any_logged_in
+        if st.get("logged_in"):
+            any_logged_in = True
+        for rec in st.get("available_models") or []:
+            if not isinstance(rec, dict):
+                continue
+            key = (str(rec.get("id") or "").strip(), str(rec.get("mode_category") or "").strip())
+            if key not in seen:
+                seen.add(key)
+                merged.append(dict(rec))
+
+    for acct in ordered:
+        _, st = load_account_auth(str(acct["name"]), base_dir=base_dir)
+        _ingest(st)
+    _ingest(base_state)
+
+    out = dict(base_state)
+    if merged:
+        out["available_models"] = merged
+    if any_logged_in:
+        out["logged_in"] = True
+    return out
+
+
 def is_failover_error(http_code: int) -> tuple[bool, int]:
     code = int(http_code)
     if code == 429:

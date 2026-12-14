@@ -1488,8 +1488,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if method != "GET":
                     raise VertexApiError(405, "INVALID_ARGUMENT", "Use GET to list models.")
                 use_mldev = not route.get("publisher") and not route.get("project")
+                catalog_state = ap.merge_pool_available_models(state)
                 models = build_vertex_model_catalog(
-                    state,
+                    catalog_state,
                     project=route.get("project") or "",
                     location=route.get("location") or "",
                     use_mldev_names=use_mldev,
@@ -1497,7 +1498,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 action_label = "listModels"
                 if use_mldev:
                     # 统一兼容 OpenAI (`/v1/models` -> {object:"list", data:[...]}), Anthropic (`data`, `has_more`) 与 Gemini (`models`)
-                    payload = mb.build_unified_models_payload(models, state)
+                    payload = mb.build_unified_models_payload(models, catalog_state)
                     payload["publisherModels"] = models
                     self._send_json(200, payload)
                 else:
@@ -1509,13 +1510,14 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     raise VertexApiError(405, "INVALID_ARGUMENT", "Use GET to fetch model info.")
                 model_label = route["model"]
                 action_label = "getModel"
+                catalog_state = ap.merge_pool_available_models(state)
                 default_model = self.server.default_model or str(cfg.get("default_model") or "")
                 _, _, canonical, _, base_canonical = self._resolve_model_with_suffix(
-                    route["model"], state, default_model
+                    route["model"], catalog_state, default_model
                 )
                 use_mldev = not route.get("publisher") and not route.get("project")
                 catalog = build_vertex_model_catalog(
-                    state,
+                    catalog_state,
                     project=route.get("project") or "",
                     location=route.get("location") or "",
                     use_mldev_names=use_mldev,
@@ -1795,9 +1797,12 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         attempt_fn: Callable[[dict[str, Any], str, str], int],
         *,
         committed_ref: list[bool] | None = None,
+        model_hint: str = "",
     ) -> int:
         preferred = (self.headers.get("x-agx-account") or "").strip() or None
         candidates = ap.iter_candidate_accounts(preferred=preferred)
+        if candidates and model_hint:
+            candidates = ap.filter_candidates_for_model(candidates, model_hint)
         if not candidates:
             self._selected_account = str(state.get("_account_name") or "")
             return attempt_fn(state, cookie_str, self._selected_account)
@@ -1841,6 +1846,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             state,
             cookie_str,
             lambda st, ck, _acct: self._handle_generate_content_once(route, body, cfg, st, ck),
+            model_hint=str(route.get("model") or ""),
         )
 
     def _handle_generate_content_once(
@@ -1934,6 +1940,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 route, body, cfg, st, ck, sse=sse, committed_ref=committed_ref
             ),
             committed_ref=committed_ref,
+            model_hint=str(route.get("model") or ""),
         )
 
     def _handle_stream_generate_content_once(
@@ -2194,6 +2201,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 body, cfg, st, ck, committed_ref=committed_ref
             ),
             committed_ref=committed_ref,
+            model_hint=str(body.get("model") or ""),
         )
 
     def _handle_openai_chat_completions_once(
@@ -2525,6 +2533,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 body, cfg, st, ck, committed_ref=committed_ref
             ),
             committed_ref=committed_ref,
+            model_hint=str(body.get("model") or ""),
         )
 
     def _handle_openai_responses_once(
@@ -2910,6 +2919,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 body, cfg, st, ck, committed_ref=committed_ref
             ),
             committed_ref=committed_ref,
+            model_hint=str(body.get("model") or ""),
         )
 
     def _handle_anthropic_messages_once(
