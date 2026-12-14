@@ -105,6 +105,7 @@ agx                                              # Full-screen TUI (trackpad his
 agx resume [keyword]                             # Search & resume 40-200 turns of web history (auto-heals expired Chrome session)
 agx -r https://share.gemini.google/ExAmPlEShArE  # Continue from share short link / URL / c_xxx (add --classic for native scrollback)
 agx chat "Audit @src/mcp_http.py"                # One-shot CLI (@file inlines local text; --output-format json)
+agx lang en                                      # Switch UI language (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; also --lang / /lang)
 ```
 
 | TUI Key / Command | Function |

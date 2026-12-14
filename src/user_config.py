@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import argparse
 import copy
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: POSIX-only module
+    import agx_fcntl_win as fcntl  # type: ignore[no-redef]
 import json
 import os
 import sys
@@ -26,6 +29,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 DEFAULT_USER_CONFIG: dict[str, Any] = {
+    "ui": {
+        "lang": "auto",
+        "svg_render": "auto",
+    },
     "auth": {
         "browser": "auto",
         "profile": "",
@@ -80,6 +87,8 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
 }
 
 ENV_OVERRIDES: tuple[tuple[str, tuple[str, str], str], ...] = (
+    ("AGX_LANG", ("ui", "lang"), "str"),
+    ("AGX_SVG_RENDER", ("ui", "svg_render"), "str"),
     ("AGX_BROWSER", ("auth", "browser"), "str"),
     ("AGX_BROWSER_PROFILE", ("auth", "profile"), "str"),
     ("AGX_AUTHUSER", ("auth", "authuser"), "str"),
@@ -299,7 +308,22 @@ def resolve_dot_key(dot_key: str) -> tuple[str, str, Any]:
 def set_config_value(dot_key: str, raw_value: Any) -> tuple[Path, Any]:
     sec_k, item_k, tmpl_v = resolve_dot_key(dot_key)
     coerced = _coerce_value(tmpl_v, raw_value, f"{sec_k}.{item_k}")
-    if f"{sec_k}.{item_k}" == "auth.page_path" and coerced in ("agent", "app"):
+    if f"{sec_k}.{item_k}" == "ui.lang":
+        import i18n as _i18n
+
+        if not _i18n.is_valid_lang_choice(str(coerced)):
+            valid_s = ", ".join(_i18n.SUPPORTED_LANGS)
+            raise ValueError(_i18n.tr(f"不支持的语言代码 `{coerced}`。可选内置语言: {valid_s}"))
+        coerced = _i18n.normalize_lang_code(str(coerced))
+        _i18n.set_ui_lang(coerced)
+    elif f"{sec_k}.{item_k}" == "ui.svg_render":
+        norm_svg = str(coerced).strip().lower()
+        if norm_svg not in ("auto", "ansi", "kitty", "iterm2", "off"):
+            import i18n as _i18n
+
+            raise ValueError(_i18n.tr("无效的 SVG 渲染模式，可选: auto / ansi / kitty / iterm2 / off"))
+        coerced = norm_svg
+    elif f"{sec_k}.{item_k}" == "auth.page_path" and coerced in ("agent", "app"):
         coerced = f"/{coerced}"
     elif f"{sec_k}.{item_k}" in ("auth.browser", "defaults.mode", "defaults.feature_mode"):
         coerced = str(coerced).lower()
@@ -330,6 +354,13 @@ def unset_config_value(dot_key: str) -> tuple[Path, bool]:
         p = save_raw_disk_config(disk)
     if sec_k == "defaults":
         _clear_stale_state_default_key(item_k)
+    elif f"{sec_k}.{item_k}" == "ui.lang":
+        try:
+            import i18n as _i18n
+
+            _i18n.set_ui_lang("auto")
+        except Exception:  # noqa: BLE001
+            pass
     return p, removed
 
 
@@ -395,6 +426,7 @@ def default_platform_user_agent() -> str:
 
 def _cmd_config(args: argparse.Namespace) -> int:
     import agx_cli as ga
+    import i18n as _i18n
 
     pal = ga.get_palette(args)
     action = args.config_action or "show"
@@ -480,12 +512,16 @@ def _cmd_config(args: argparse.Namespace) -> int:
     state = ga.load_state()
     best_model, best_effort = ga.pick_best_account_model(state)
     agent_sup = state.get("agent_supported", True)
-    print(pal.header(f"agx 用户配置中心 ({p}{' · 已存在' if p.is_file() else ' · 使用自适应默认'})"))
+    exists_note = _i18n.tr(" · 已存在") if p.is_file() else _i18n.tr(" · 使用自适应默认")
+    sandbox_note = _i18n.tr("已支持") if agent_sup else _i18n.tr("未开通(自动回退 /app 标准对话)")
+    print(pal.header(_i18n.tr(f"agx 用户配置中心 ({p}{exists_note})")))
     print(
         pal.meta(
-            f"当前账号动态自适应诊断: 最优可用模型={best_model} (effort={best_effort}) | "
-            f"/agent 沙盒={'已支持' if agent_sup else '未开通(自动回退 /app 标准对话)'} | "
-            f"实时模型数={len(state.get('available_models') or [])}"
+            _i18n.tr(
+                f"当前账号动态自适应诊断: 最优可用模型={best_model} (effort={best_effort}) | "
+                f"/agent 沙盒={sandbox_note} | "
+                f"实时模型数={len(state.get('available_models') or [])}"
+            )
         )
     )
     print("")
@@ -495,7 +531,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         for item_k, val in sec_dict.items():
             is_custom = item_k in disk_sec
             val_disp = ga.mask_secret(str(val), False) if (item_k == "proxy" and "@" in str(val) and not getattr(args, "show_secrets", False)) else json.dumps(val, ensure_ascii=False)
-            tag = pal.ok(" (用户自定义)") if is_custom else pal.meta(" (默认)")
+            tag = pal.ok(_i18n.tr(" (用户自定义)")) if is_custom else pal.meta(_i18n.tr(" (默认)"))
             print(f"  {sec_k}.{item_k:26s} = {pal.model(val_disp) if is_custom else val_disp}{tag}")
         print("")
     print(pal.meta("常用修改示例:"))

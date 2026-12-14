@@ -46,7 +46,9 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
 import agx_cli as ga
+import i18n
 import interactive_support as isup
+import user_config as uc
 import vertex_gateway as vg
 
 StyleAndTextTuples = list[tuple[str, str]]
@@ -85,6 +87,7 @@ TUI_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/history", "查看本次 TUI 提问历史"),
     ("/list", "从服务端拉取近期 Agent 会话列表"),
     ("/sync", "后台刷新页面配置、XSRF 与实时模型"),
+    ("/lang", "查看或切换界面语言（auto/en/zh-CN/zh-TW/ja/ko/es/fr/de）"),
     ("/clear", "清空视口并保留当前会话上下文"),
     ("/exit", "退出 TUI（自动关闭内置网关）"),
     ("/quit", "退出 TUI"),
@@ -253,9 +256,10 @@ class InteractivePickerState:
             low = self.filter_text.lower()
             opts: list[dict[str, Any]] = []
             for c in convs:
-                title = str(c.get("title") or "(无标题)")
+                raw_title = str(c.get("title") or "")
+                title = i18n.tr("(无标题)") if raw_title in ("", "(无标题)") else raw_title
                 cid = str(c.get("id") or "")
-                if low and (low not in title.lower() and low not in cid.lower()):
+                if low and (low not in title.lower() and low not in raw_title.lower() and low not in cid.lower()):
                     continue
                 opts.append({
                     "label": title,
@@ -264,7 +268,7 @@ class InteractivePickerState:
                 })
             if self.prompt.get("next_page_token"):
                 opts.append({
-                    "label": "加载更多网页历史会话…",
+                    "label": i18n.tr("加载更多网页历史会话…"),
                     "value": "__LOAD_MORE__",
                     "is_load_more": True,
                 })
@@ -274,7 +278,7 @@ class InteractivePickerState:
             if not q:
                 return []
             opts = [dict(o) for o in (q.get("options") or [])]
-            opts.append({"label": "其他（自定义输入）", "value": "__CUSTOM__", "is_custom": True})
+            opts.append({"label": i18n.tr("其他（自定义输入）"), "value": "__CUSTOM__", "is_custom": True})
             return opts
         return [dict(o) for o in (self.prompt.get("options") or [])]
 
@@ -787,7 +791,8 @@ def _render_answer_text_lines(
             out_lines.extend(_wrap_styled_fragments([("class:text", raw_line)], width, first_prefix=indent, cont_prefix=indent))
         return out_lines
 
-    raw_lines = text.splitlines()
+    norm_text = ga._normalize_unfenced_svgs_for_render(text)
+    raw_lines = norm_text.splitlines()
     i = 0
     n = len(raw_lines)
     code_block_seq = 0
@@ -807,7 +812,36 @@ def _render_answer_text_lines(
                     break
                 code_buf.append(raw_lines[i])
                 i += 1
-            out_lines.extend(_render_code_block_box(code_buf, lang, width, closed=closed, block_index=code_block_seq))
+            rendered_svg_lines: list[StyleAndTextTuples] = []
+            if closed and lang.lower() in ("svg", "xml", "html", ""):
+                try:
+                    import svg_render as _sr
+
+                    if _sr.get_svg_render_mode() != "off":
+                        blks = _sr.extract_svg_blocks(f"```{lang}\n" + "\n".join(code_buf) + "\n```")
+                        if blks:
+                            ptk_frags = _sr.render_svg_ptk_fragments(
+                                blks[0].raw_svg,
+                                max_cols=min(72, max(28, width - 8)),
+                                indent="  ",
+                            )
+                            cur_row: StyleAndTextTuples = []
+                            for st_s, tx_s in ptk_frags:
+                                parts_nl = tx_s.split("\n")
+                                for pidx, seg_s in enumerate(parts_nl):
+                                    if seg_s:
+                                        cur_row.append((st_s, seg_s))
+                                    if pidx < len(parts_nl) - 1:
+                                        rendered_svg_lines.append(cur_row or [("class:text", "")])
+                                        cur_row = []
+                            if cur_row:
+                                rendered_svg_lines.append(cur_row)
+                except Exception:  # noqa: BLE001
+                    rendered_svg_lines = []
+            if rendered_svg_lines:
+                out_lines.extend(rendered_svg_lines)
+            else:
+                out_lines.extend(_render_code_block_box(code_buf, lang, width, closed=closed, block_index=code_block_seq))
             continue
 
         # 检测连续 Markdown 表格块
@@ -920,7 +954,7 @@ class TuiSlashCompleter(Completer):
             low = stripped.lower()
             for cmd_name, desc in TUI_SLASH_COMMANDS:
                 if cmd_name.startswith(low):
-                    yield Completion(cmd_name, start_position=-len(stripped), display_meta=desc)
+                    yield Completion(cmd_name, start_position=-len(stripped), display_meta=i18n.tr(desc))
             return
 
         cmd_part, _, rest = stripped.partition(" ")
@@ -991,10 +1025,12 @@ class TuiSlashCompleter(Completer):
                 ("aiza", "创建 AIzaSy 风格 API Key"),
                 ("rotate", "轮换主 API Key"),
             ]
+        elif cmd_l in ("/lang", "/language"):
+            candidates = [(code, i18n.LANG_DISPLAY_NAMES.get(code, code)) for code in i18n.SUPPORTED_LANGS]
 
         for cand, desc in candidates:
-            if cand.startswith(sub_low):
-                yield Completion(cand, start_position=-len(rest_l), display_meta=desc)
+            if cand.lower().startswith(sub_low):
+                yield Completion(cand, start_position=-len(rest_l), display_meta=i18n.tr(desc))
 
 
 class TranscriptControl(UIControl):
@@ -1273,11 +1309,11 @@ class GeminiTuiApp:
             pass
 
     def flash(self, message: str, seconds: float = 3.5) -> None:
-        self.footer_flash = message
+        self.footer_flash = i18n.tr(str(message))
         self.footer_flash_until = time.monotonic() + seconds
         self.invalidate()
 
-    def add_notice(self, title: str, lines: list[str], level: str = "info") -> None:
+    def add_notice(self, title: str, lines: list[Any], level: str = "info") -> None:
         self.entries.append({"kind": "notice", "title": title, "lines": lines, "level": level})
         self.transcript_control.auto_follow = True
         self.touch()
@@ -1306,7 +1342,7 @@ class GeminiTuiApp:
     def _cycle_thinking(self) -> str:
         idx = ga.REPL_THINK_CYCLE.index(self.thinking_mode) if self.thinking_mode in ga.REPL_THINK_CYCLE else -1
         self.thinking_mode = ga.REPL_THINK_CYCLE[(idx + 1) % len(ga.REPL_THINK_CYCLE)]
-        desc = {"expanded": "展开思考树", "compact": "单行思考摘要", "off": "隐藏思考"}[self.thinking_mode]
+        desc = i18n.tr({"expanded": "展开思考树", "compact": "单行思考摘要", "off": "隐藏思考"}[self.thinking_mode])
         self.flash(f"thinking 模式 -> {self.thinking_mode} ({desc})")
         self.touch()
         return self.thinking_mode
@@ -1319,7 +1355,7 @@ class GeminiTuiApp:
     def _render_topbar(self) -> StyleAndTextTuples:
         cols = self._term_cols()
         model_disp = self.current_model_display()
-        sess_tag = f"续聊:{self.conv_id[:10]}" if self.conv_id else "新会话"
+        sess_tag = i18n.tr(f"续聊:{self.conv_id[:10]}") if self.conv_id else i18n.tr("新会话")
         gw = self._gw_status_info()
         port_s = gw["urls"]["port"]
 
@@ -1339,14 +1375,14 @@ class GeminiTuiApp:
                     speed_style = "class:topbar.ok"
                 else:
                     th_s = max(0.0, time.monotonic() - float(self.active_turn.get("started_at") or time.monotonic()))
-                    speed_chip = f"∴ 思考 {th_s:.1f}s"
+                    speed_chip = i18n.tr(f"∴ 思考 {th_s:.1f}s")
                     speed_style = "class:topbar.warn"
         elif isinstance(self.last_telemetry, dict):
             last_dec = float(self.last_telemetry.get("decode_tokens_per_sec") or 0.0)
             last_e2e = float(self.last_telemetry.get("e2e_tokens_per_sec") or 0.0)
             show_rate = last_dec if last_dec > 0 else last_e2e
             if show_rate > 0:
-                lbl = "解码" if last_dec > 0 else "速率"
+                lbl = i18n.tr("解码") if last_dec > 0 else i18n.tr("速率")
                 speed_chip = f"⚡ {lbl} {show_rate:.1f} t/s"
                 speed_style = "class:topbar.model"
 
@@ -1354,7 +1390,8 @@ class GeminiTuiApp:
             if gw["running"]:
                 gw_pill = ("class:topbar.ok", f" ● Vertex GW :{port_s} ({gw['total_requests']}) ")
             elif gw["external_running"]:
-                gw_pill = ("class:topbar.ok", f" ● Vertex GW :{port_s} (外部) ")
+                ext_lbl = i18n.tr("外部")
+                gw_pill = ("class:topbar.ok", f" ● Vertex GW :{port_s} ({ext_lbl}) ")
             else:
                 gw_pill = ("class:topbar.off", " ○ GW:OFF ")
             left: StyleAndTextTuples = [
@@ -1378,7 +1415,8 @@ class GeminiTuiApp:
             if gw["running"]:
                 gw_pill = ("class:topbar.ok", f" ● GW:{port_s}({gw['total_requests']}) ")
             elif gw["external_running"]:
-                gw_pill = ("class:topbar.ok", f" ● GW:{port_s}(外) ")
+                ext_s = i18n.tr("外")
+                gw_pill = ("class:topbar.ok", f" ● GW:{port_s}({ext_s}) ")
             else:
                 gw_pill = ("class:topbar.off", " ○ GW:OFF ")
             left = [
@@ -1433,9 +1471,13 @@ class GeminiTuiApp:
         if key_raw:
             key_disp = key_raw if self.gw_reveal_key else ga.mask_secret(key_raw, False)
         else:
-            key_disp = "(尚未生成，输入 /gw start 或 /gw key 一键生成)"
+            key_disp = i18n.tr("(尚未生成，输入 /gw start 或 /gw key 一键生成)")
 
-        mode_tag = "运行中 (内置)" if gw["running"] else ("运行中 (外部进程)" if gw["external_running"] else "未启动")
+        mode_tag = (
+            i18n.tr("运行中 (内置)")
+            if gw["running"]
+            else (i18n.tr("运行中 (外部进程)") if gw["external_running"] else i18n.tr("未启动"))
+        )
         title_style = "class:gw.title" if running else "class:gw.title.off"
         cols = self._term_cols()
         inner_w = max(24, cols - 2)
@@ -1444,8 +1486,8 @@ class GeminiTuiApp:
 
         header_frags: StyleAndTextTuples = [
             ("class:gw.frame", "╭─ "),
-            (title_style, f"Vertex AI 兼容网关 · {mode_tag}"),
-            ("class:gw.dim", f" [请求:{gw['total_requests']} 活跃:{gw['active_requests']} 错误:{gw['error_requests']}] (Ctrl+G 收起)"),
+            (title_style, i18n.tr(f"Vertex AI 兼容网关 · {mode_tag}")),
+            ("class:gw.dim", " " + i18n.tr(f"[请求:{gw['total_requests']} 活跃:{gw['active_requests']} 错误:{gw['error_requests']}] (Ctrl+G 收起)")),
         ]
         lines: list[StyleAndTextTuples] = [_clip_fragments_to_width(header_frags, cols)]
 
@@ -1458,11 +1500,11 @@ class GeminiTuiApp:
                 ("class:gw.key", key_disp),
             ],
             [
-                ("class:gw.label", "Vertex 端点: "),
+                ("class:gw.label", i18n.tr("Vertex 端点: ")),
                 ("class:gw.url", f"{urls['vertex_project_base']}/publishers/google/models/{{model}}:streamGenerateContent?alt=sse"),
             ],
             [
-                ("class:gw.dim", "快捷操作: /gw start [端口] · /gw stop · /gw key · /gw rotate · /gw snippet · /gw copy"),
+                ("class:gw.dim", i18n.tr("快捷操作: /gw start [端口] · /gw stop · /gw key · /gw rotate · /gw snippet · /gw copy")),
             ],
         ]
         recent = gw.get("recent_logs") or []
@@ -1511,14 +1553,14 @@ class GeminiTuiApp:
             self.picker._sync_window(len(opts), max_rows=max_rows)
             start = self.picker.scroll_offset
             end = min(len(opts), start + max_rows)
-            filt_tag = f" · 搜索: {self.picker.filter_text}" if self.picker.filter_text else ""
+            filt_tag = (" · " + i18n.tr(f"搜索: {self.picker.filter_text}")) if self.picker.filter_text else ""
             matched_count = sum(1 for o in opts if not o.get("is_load_more"))
-            header_title = f"选择 Gemini 网页历史会话 ({matched_count}/{total_all} 条{filt_tag})"
+            header_title = i18n.tr(f"选择 Gemini 网页历史会话 ({matched_count}/{total_all} 条{filt_tag})")
             if not opts:
-                body_rows.append([("class:warn", "未匹配到历史会话（按 Esc 清空过滤词，或改换关键词）")])
+                body_rows.append([("class:warn", i18n.tr("未匹配到历史会话（按 Esc 清空过滤词，或改换关键词）"))])
             else:
                 if start > 0:
-                    body_rows.append([("class:picker.dim", f"  ↑ 上方还有 {start} 条…")])
+                    body_rows.append([("class:picker.dim", "  " + i18n.tr(f"↑ 上方还有 {start} 条…"))])
                 for idx in range(start, end):
                     opt = opts[idx]
                     focused = idx == self.picker.opt_idx
@@ -1527,24 +1569,25 @@ class GeminiTuiApp:
                         st = "class:picker.opt.selected" if focused else "class:model"
                         body_rows.append([(st, f"{pointer}⟳ {opt['label']}")])
                     else:
-                        pin_tag = " [置顶]" if opt.get("pinned") else ""
+                        pin_tag = (" " + i18n.tr("[置顶]")) if opt.get("pinned") else ""
                         cid_s = str(opt.get("value") or "")
                         st = "class:picker.opt.selected" if focused else "class:picker.opt"
                         row_f: StyleAndTextTuples = [(st, f"{pointer}{idx + 1:2d}. {opt['label']}{pin_tag} ")]
                         row_f.append(("class:picker.dim", f"({cid_s})"))
                         body_rows.append(row_f)
                 if end < len(opts):
-                    body_rows.append([("class:picker.dim", f"  ↓ 下方还有 {len(opts) - end} 条…")])
-            body_rows.append([("class:picker.dim", "↑/↓ 选择 · 直接在下方打字实时搜索标题 · Enter 加载并续聊 · Esc 清空/关闭")])
+                    body_rows.append([("class:picker.dim", "  " + i18n.tr(f"↓ 下方还有 {len(opts) - end} 条…"))])
+            body_rows.append([("class:picker.dim", i18n.tr("↑/↓ 选择 · 直接在下方打字实时搜索标题 · Enter 加载并续聊 · Esc 清空/关闭"))])
         elif kind == "questionnaire":
             qs = p.get("questions") or []
             q = self.picker.current_question() or {}
             answered_cnt = len(self.picker.answers)
-            mode_tag = "多选·空格勾选" if q.get("multi") else "单选"
-            header_title = f"交互选择 · 问题 {self.picker.q_idx + 1}/{len(qs)} ({mode_tag} · 已答 {answered_cnt}/{len(qs)})"
-            body_rows.append([( "class:picker.question", f"Q{self.picker.q_idx + 1}. {q.get('question', '')}" )])
+            mode_tag = i18n.tr("多选·空格勾选") if q.get("multi") else i18n.tr("单选")
+            header_title = i18n.tr(f"交互选择 · 问题 {self.picker.q_idx + 1}/{len(qs)} ({mode_tag} · 已答 {answered_cnt}/{len(qs)})")
+            body_rows.append([("class:picker.question", f"Q{self.picker.q_idx + 1}. {q.get('question', '')}")])
             if self.picker.q_idx in self.picker.answers:
-                body_rows.append([("class:picker.done", f"已选: {self.picker.answers[self.picker.q_idx]}")])
+                ans_val = str(self.picker.answers[self.picker.q_idx])
+                body_rows.append([("class:picker.done", i18n.tr("已选: __AGX_ANS__").replace("__AGX_ANS__", ans_val))])
             opts = self.picker.current_options()
             picked_set = self.picker.multi_selected.get(self.picker.q_idx) or set()
             for idx, opt in enumerate(opts):
@@ -1556,21 +1599,24 @@ class GeminiTuiApp:
                     box = f"[{idx + 1}] " if not opt.get("is_custom") else "[0] "
                 st = "class:picker.opt.selected" if focused else "class:picker.opt"
                 body_rows.append([(st, f"{pointer}{box}{opt.get('label', '')}")])
-            hint = "↑/↓ 选择 · Enter 确认 · ←/→/Tab 切题 · 1-9 快选 · Esc 收起"
+            hint = i18n.tr("↑/↓ 选择 · Enter 确认 · ←/→/Tab 切题 · 1-9 快选 · Esc 收起")
             if self.picker.editing_custom:
-                hint = "正在下方输入本题自定义回答：按 Enter 确认本题 · Esc 返回选项"
+                hint = i18n.tr("正在下方输入本题自定义回答：按 Enter 确认本题 · Esc 返回选项")
             body_rows.append([("class:picker.dim", hint)])
         elif kind == "action_card":
-            header_title = f"⚠ 操作确认卡片 · {p.get('title') or '操作确认'}"
+            raw_card_t = str(p.get("title") or "")
+            card_t = raw_card_t if raw_card_t else i18n.tr("操作确认")
+            header_title = i18n.tr("⚠ 操作确认卡片 · __AGX_CARD_T__").replace("__AGX_CARD_T__", card_t)
             if p.get("warning"):
                 body_rows.append([("class:error", str(p["warning"]))])
             for d in (p.get("details") or [])[:2]:
-                body_rows.append([("class:picker.question", f"[{d.get('label', '详情')}]")])
+                d_lbl = str(d.get("label") or "") or i18n.tr("详情")
+                body_rows.append([("class:picker.question", f"[{d_lbl}]")])
                 d_lines = str(d.get("content") or "").splitlines()
                 for ln in d_lines[:8]:
                     body_rows.append([("class:code", ln)])
                 if len(d_lines) > 8:
-                    body_rows.append([("class:picker.dim", f"... (完整命令共 {len(d_lines)} 行，上方对话区可滚动查看全部)")])
+                    body_rows.append([("class:picker.dim", i18n.tr(f"... (完整命令共 {len(d_lines)} 行，上方对话区可滚动查看全部)"))])
             if p.get("footnote"):
                 body_rows.append([("class:picker.dim", str(p["footnote"]))])
             opts = self.picker.current_options()
@@ -1582,16 +1628,18 @@ class GeminiTuiApp:
                 else:
                     st = "class:picker.opt"
                 body_rows.append([(st, f"{pointer}[{idx + 1}] {opt.get('label', '')}")])
-            body_rows.append([("class:picker.dim", "请审阅操作详情后按 ↑/↓ 选择 · Enter 发送决定 · Esc 取消")])
+            body_rows.append([("class:picker.dim", i18n.tr("请审阅操作详情后按 ↑/↓ 选择 · Enter 发送决定 · Esc 取消"))])
         else:
-            header_title = f"推荐后续方向 · {p.get('message') or '选择一项继续'}"
+            raw_msg = str(p.get("message") or "")
+            msg_disp = raw_msg if raw_msg else i18n.tr("选择一项继续")
+            header_title = i18n.tr("推荐后续方向 · __AGX_ELIC_M__").replace("__AGX_ELIC_M__", msg_disp)
             opts = self.picker.current_options()
             for idx, opt in enumerate(opts):
                 focused = idx == self.picker.opt_idx
                 pointer = "▸ " if focused else "  "
                 st = "class:picker.opt.selected" if focused else "class:picker.opt"
                 body_rows.append([(st, f"{pointer}[{idx + 1}] {opt.get('label', '')}")])
-            body_rows.append([("class:picker.dim", "↑/↓ 或 1-9 选择 · Enter 直接发送 · Esc 收起")])
+            body_rows.append([("class:picker.dim", i18n.tr("↑/↓ 或 1-9 选择 · Enter 直接发送 · Esc 收起"))])
 
         header_frags: StyleAndTextTuples = [
             (f_cls, "╭─ "),
@@ -1617,20 +1665,18 @@ class GeminiTuiApp:
         pct = int(round((cur_sc / max_sc) * 100))
         top_line = cur_sc + 1
         bot_line = min(total_lines, cur_sc + self.transcript_control.last_height)
-        return [
-            (
-                "class:scroll.hint",
-                f" ↑ 历史回看 ({pct}% · 行 {top_line}-{bot_line}/{total_lines}) · 触控板/↑↓ 滚动 · PgUp/PgDn 快翻 · End 回到底部 ",
-            )
-        ]
+        hint_s = i18n.tr(
+            f"↑ 历史回看 ({pct}% · 行 {top_line}-{bot_line}/{total_lines}) · 触控板/↑↓ 滚动 · PgUp/PgDn 快翻 · End 回到底部"
+        )
+        return [("class:scroll.hint", f" {hint_s} ")]
 
     def _render_composer_top(self) -> StyleAndTextTuples:
         cols = self._term_cols()
         if self.picker.active and self.picker.kind() == "conversation_picker":
             lead = [
                 ("class:picker.frame", "╭─ "),
-                ("class:picker.title", "⌕ 输入关键字过滤网页历史会话"),
-                ("class:picker.frame", " (↑/↓ 选择 · Enter 接续 · Esc 关闭) "),
+                ("class:picker.title", i18n.tr("⌕ 输入关键字过滤网页历史会话")),
+                ("class:picker.frame", f" {i18n.tr('(↑/↓ 选择 · Enter 接续 · Esc 关闭)')} "),
             ]
             lead = _clip_fragments_to_width(lead, max(16, cols - 2))
             rem = max(0, cols - _fragments_width(lead) - 1)
@@ -1641,8 +1687,8 @@ class GeminiTuiApp:
             q_num = self.picker.q_idx + 1
             lead = [
                 ("class:picker.frame", "╭─ "),
-                ("class:picker.title", f"✎ 输入问题 {q_num} 的自定义回答"),
-                ("class:picker.frame", " (Enter 确认 · Esc 返回选项) "),
+                ("class:picker.title", i18n.tr(f"✎ 输入问题 {q_num} 的自定义回答")),
+                ("class:picker.frame", f" {i18n.tr('(Enter 确认 · Esc 返回选项)')} "),
             ]
             lead = _clip_fragments_to_width(lead, max(16, cols - 2))
             rem = max(0, cols - _fragments_width(lead) - 1)
@@ -1662,22 +1708,24 @@ class GeminiTuiApp:
                 p_tps = float(ls.get("peak_tokens_per_sec") or 0.0)
                 o_tok = int(ls.get("output_tokens_est") or 0)
                 if l_tps > 0:
-                    pk_s = f" · 峰值 {p_tps:.0f}" if p_tps > l_tps * 1.08 else ""
-                    live_info = f"解码 {l_tps:.1f} t/s{pk_s} · 已出 {ga.format_token_count_short(o_tok)} tok ({int(elapsed_s)}s)"
+                    pk_s = (" · " + i18n.tr(f"峰值 {p_tps:.0f}")) if p_tps > l_tps * 1.08 else ""
+                    live_info = i18n.tr(
+                        f"解码 {l_tps:.1f} t/s{pk_s} · 已出 {ga.format_token_count_short(o_tok)} tok ({int(elapsed_s)}s)"
+                    )
                 elif o_tok > 0:
-                    live_info = f"已出 {ga.format_token_count_short(o_tok)} tok ({int(elapsed_s)}s)"
+                    live_info = i18n.tr(f"已出 {ga.format_token_count_short(o_tok)} tok ({int(elapsed_s)}s)")
             if live_info:
-                msg = (
-                    f"{glyph} {live_info} · 按 Esc 或 Ctrl+C 中断"
-                    if cols >= 80
-                    else f"{glyph} {live_info} · Esc 中断"
-                )
+                stop_hint = i18n.tr("按 Esc 或 Ctrl+C 中断") if cols >= 80 else i18n.tr("Esc 中断")
+                msg = f"{glyph} {live_info} · {stop_hint}"
             else:
-                msg = (
-                    f"{glyph} 思考中 ({int(elapsed_s)}s)... 按 Esc 或 Ctrl+C 中断 (活跃思考自动续期 · 空闲上限 {self.timeout}s)"
+                think_body = (
+                    i18n.tr(
+                        f"思考中 ({int(elapsed_s)}s)... 按 Esc 或 Ctrl+C 中断 (活跃思考自动续期 · 空闲上限 {self.timeout}s)"
+                    )
                     if cols >= 84
-                    else f"{glyph} 思考中 ({int(elapsed_s)}s)... Esc/Ctrl+C 中断"
+                    else i18n.tr(f"思考中 ({int(elapsed_s)}s)... Esc/Ctrl+C 中断")
                 )
+                msg = f"{glyph} {think_body}"
             lead: StyleAndTextTuples = [
                 ("class:composer.border.busy", "╭─ "),
                 ("class:composer.title.busy", msg),
@@ -1691,13 +1739,13 @@ class GeminiTuiApp:
         if cols >= 72:
             lead = [
                 ("class:composer.border", "╭─ "),
-                ("class:composer.title", "❯ 提问或输入 / 命令"),
-                ("class:composer.border", "  (Enter 发送 · Ctrl+J 换行 · / 补全) "),
+                ("class:composer.title", i18n.tr("❯ 提问或输入 / 命令")),
+                ("class:composer.border", f"  {i18n.tr('(Enter 发送 · Ctrl+J 换行 · / 补全)')} "),
             ]
         else:
             lead = [
                 ("class:composer.border", "╭─ "),
-                ("class:composer.title", "❯ 提问 / 命令"),
+                ("class:composer.title", i18n.tr("❯ 提问 / 命令")),
                 ("class:composer.border", " "),
             ]
         lead = _clip_fragments_to_width(lead, max(16, cols - 2))
@@ -1715,37 +1763,38 @@ class GeminiTuiApp:
         cols = self._term_cols()
         now = time.monotonic()
         if self.footer_flash and now < self.footer_flash_until:
+            flash_s = i18n.tr(self.footer_flash)
             raw: StyleAndTextTuples = [
-                ("class:footer.notice", f" ✦ {self.footer_flash}  "),
-                ("class:footer", "│ Shift+Tab effort · Ctrl+O 思考 · Ctrl+G Vertex网关 · /help"),
+                ("class:footer.notice", f" ✦ {flash_s}  "),
+                ("class:footer", i18n.tr("│ Shift+Tab effort · Ctrl+O 思考 · Ctrl+G Vertex网关 · /help")),
             ]
             return _clip_fragments_to_width(raw, cols)
-        mouse_tag = "滚轮捕获:开(⌥拖选)" if self.mouse_enabled else "触控板滚动+划选复制:开"
+        mouse_tag = i18n.tr("滚轮捕获:开(⌥拖选)") if self.mouse_enabled else i18n.tr("触控板滚动+划选复制:开")
         if cols >= 92:
             raw = [
                 ("class:footer.key", " Shift+Tab"),
                 ("class:footer", " effort · "),
                 ("class:footer.key", "Ctrl+O"),
-                ("class:footer", " 思考 · "),
+                ("class:footer", f" {i18n.tr('思考')} · "),
                 ("class:footer.key", "Ctrl+P"),
-                ("class:footer", " 选择面板 · "),
+                ("class:footer", f" {i18n.tr('选择面板')} · "),
                 ("class:footer.key", "Ctrl+G"),
-                ("class:footer", " 网关 · "),
-                ("class:footer.key", "滚轮/↑↓"),
-                ("class:footer", " 滚历史 · "),
+                ("class:footer", f" {i18n.tr('网关')} · "),
+                ("class:footer.key", i18n.tr("滚轮/↑↓")),
+                ("class:footer", f" {i18n.tr('滚历史')} · "),
                 ("class:footer.key", "⌥↑↓"),
-                ("class:footer", f" 翻输入 · {mouse_tag}"),
+                ("class:footer", f" {i18n.tr('翻输入')} · {mouse_tag}"),
             ]
         else:
             raw = [
                 ("class:footer.key", " S-Tab"),
-                ("class:footer", " 强度 · "),
+                ("class:footer", f" {i18n.tr('强度')} · "),
                 ("class:footer.key", "^O"),
-                ("class:footer", " 思考 · "),
+                ("class:footer", f" {i18n.tr('思考')} · "),
                 ("class:footer.key", "^G"),
-                ("class:footer", " 网关 · "),
+                ("class:footer", f" {i18n.tr('网关')} · "),
                 ("class:footer.key", "^C"),
-                ("class:footer", f" 退出 · {mouse_tag}"),
+                ("class:footer", f" {i18n.tr('退出')} · {mouse_tag}"),
             ]
         return _clip_fragments_to_width(raw, cols)
 
@@ -1839,13 +1888,17 @@ class GeminiTuiApp:
         for entry in self.entries:
             kind = entry.get("kind")
             if kind == "welcome":
-                sess_desc = f"续聊 {self.conv_id}" if self.conv_id else "新会话"
+                sess_desc = i18n.tr(f"续聊 {self.conv_id}") if self.conv_id else i18n.tr("新会话")
                 gw = self._gw_status_info()
-                gw_desc = f"运行中 ({gw['urls']['base_url']})" if (gw["running"] or gw["external_running"]) else "未启动（输入 /gw start 或按 Ctrl+G）"
+                gw_desc = (
+                    i18n.tr(f"运行中 ({gw['urls']['base_url']})")
+                    if (gw["running"] or gw["external_running"])
+                    else i18n.tr("未启动（输入 /gw start 或按 Ctrl+G）")
+                )
                 rows: list[StyleAndTextTuples] = [
                     [
                         ("class:accent", "✦ "),
-                        ("class:text", "当前模型: "),
+                        ("class:text", f"{i18n.tr('当前模型:')} "),
                         ("class:model", self.current_model_display()),
                         ("class:text", "   effort: "),
                         ("class:model", self.effort),
@@ -1853,18 +1906,18 @@ class GeminiTuiApp:
                         ("class:model", self.thinking_mode),
                     ],
                     [
-                        ("class:meta", "◎ 会话状态: "),
-                        ("class:meta", f"{sess_desc}   通道: {self.mode}   排版: {self.markdown_mode}"),
+                        ("class:meta", f"◎ {i18n.tr('会话状态:')} "),
+                        ("class:meta", f"{sess_desc}   {i18n.tr('通道:')} {self.mode}   {i18n.tr('排版:')} {self.markdown_mode}"),
                     ],
                     [
-                        ("class:ok" if (gw["running"] or gw["external_running"]) else "class:meta", "◈ Vertex 网关: "),
+                        ("class:ok" if (gw["running"] or gw["external_running"]) else "class:meta", f"◈ {i18n.tr('Vertex 网关:')} "),
                         ("class:gw.url" if (gw["running"] or gw["external_running"]) else "class:meta", gw_desc),
                     ],
                     [
-                        ("class:meta", "/help 帮助 · /m 换模型 · /e 强度 · /gw start 启Vertex网关 · /key 查Key · /exit 退出"),
+                        ("class:meta", i18n.tr("/help 帮助 · /m 换模型 · /e 强度 · /gw start 启Vertex网关 · /key 查Key · /exit 退出")),
                     ],
                 ]
-                out.extend(_render_rounded_box("✦ Gemini Agent TUI", rows, width))
+                out.extend(_render_rounded_box(i18n.tr("✦ Gemini Agent TUI"), rows, width))
                 out.append([])
                 continue
 
@@ -1878,7 +1931,8 @@ class GeminiTuiApp:
             if kind == "notice":
                 lvl = entry.get("level", "info")
                 t_style = {"ok": "class:ok", "warn": "class:warn", "error": "class:error"}.get(lvl, "class:model")
-                title = str(entry.get("title") or "")
+                raw_nt = str(entry.get("title") or "")
+                title = raw_nt if entry.get("raw_title") else i18n.tr(raw_nt)
                 if title:
                     out.extend(
                         _wrap_styled_fragments(
@@ -1890,9 +1944,13 @@ class GeminiTuiApp:
                     )
                 for ln in entry.get("lines") or []:
                     if isinstance(ln, list):
-                        out.extend(_wrap_styled_fragments(ln, width, first_prefix=[("class:text", "  ")], cont_prefix=[("class:text", "  ")]))
+                        loc_frags: StyleAndTextTuples = [
+                            (st_c, i18n.tr(str(tx_c)) if st_c == "class:meta" else str(tx_c))
+                            for st_c, tx_c in ln
+                        ]
+                        out.extend(_wrap_styled_fragments(loc_frags, width, first_prefix=[("class:text", "  ")], cont_prefix=[("class:text", "  ")]))
                     else:
-                        out.extend(_wrap_styled_fragments([("class:text", str(ln))], width, first_prefix=[("class:text", "  ")], cont_prefix=[("class:text", "  ")]))
+                        out.extend(_wrap_styled_fragments([("class:text", i18n.tr(str(ln)))], width, first_prefix=[("class:text", "  ")], cont_prefix=[("class:text", "  ")]))
                 out.append([])
                 continue
 
@@ -1906,7 +1964,9 @@ class GeminiTuiApp:
 
     def _render_turn_entry(self, turn: dict[str, Any], width: int, out: list[StyleAndTextTuples]) -> None:
         state_flag = str(turn.get("state") or "done")
-        model_lbl = str(turn.get("actual_model") or turn.get("model_display") or "Gemini")
+        raw_model_lbl = str(turn.get("actual_model") or turn.get("model_display") or "Gemini")
+        is_hist_lbl = raw_model_lbl.startswith("历史记录 #")
+        model_lbl = i18n.tr(raw_model_lbl) if is_hist_lbl else raw_model_lbl
         effort_lbl = str(turn.get("effort") or "auto")
         statuses: list[str] = list(turn.get("statuses") or [])
         thoughts: list[str] = list(turn.get("thoughts") or [])
@@ -1956,12 +2016,13 @@ class GeminiTuiApp:
                 out.extend(_wrap_styled_fragments([("class:thought.rail", f"  └─ Thought for {t_elapsed:.1f}s")], width))
             out.append([])
         elif self.thinking_mode == "compact" and (thoughts or headers):
+            expand_lbl = i18n.tr("Ctrl+O 展开")
             if state_flag == "streaming" and not text:
                 glyph = SPINNER_FRAMES[self.spinner_idx % len(SPINNER_FRAMES)]
                 latest = headers[-1] if headers else str(thoughts[-1]).splitlines()[0][:42]
                 out.extend(
                     _wrap_styled_fragments(
-                        [("class:thought.body", f"Thinking: {latest}… ({t_elapsed:.1f}s · Ctrl+O 展开)")],
+                        [("class:thought.body", f"Thinking: {latest}… ({t_elapsed:.1f}s · {expand_lbl})")],
                         width,
                         first_prefix=[("class:accent", f"  {glyph} ")],
                         cont_prefix=[("class:thought.body", "    ")],
@@ -1969,7 +2030,7 @@ class GeminiTuiApp:
                 )
             else:
                 steps_tail = " → ".join(headers[-3:]) if headers else ""
-                detail = f" ({steps_tail} · Ctrl+O 展开)" if steps_tail else " (Ctrl+O 展开思考)"
+                detail = f" ({steps_tail} · {expand_lbl})" if steps_tail else f" ({i18n.tr('Ctrl+O 展开思考')})"
                 out.extend(
                     _wrap_styled_fragments(
                         [("class:thought.body", f"Thought for {t_elapsed:.1f}s{detail}")],
@@ -1984,9 +2045,10 @@ class GeminiTuiApp:
             glyph = SPINNER_FRAMES[self.spinner_idx % len(SPINNER_FRAMES)]
             elapsed_now = max(0.0, time.monotonic() - float(turn.get("started_at") or time.monotonic()))
             label = "Working…" if self.thinking_mode == "off" else "Thinking…"
+            stop_lbl = i18n.tr("Esc/Ctrl+C 中断")
             out.extend(
                 _wrap_styled_fragments(
-                    [("class:thought.body", f"{label} ({elapsed_now:.1f}s · Esc/Ctrl+C 中断)")],
+                    [("class:thought.body", f"{label} ({elapsed_now:.1f}s · {stop_lbl})")],
                     width,
                     first_prefix=[("class:accent", f"  {glyph} ")],
                     cont_prefix=[("class:thought.body", "    ")],
@@ -2015,7 +2077,7 @@ class GeminiTuiApp:
             self._render_turn_interactive_cards(interactive_prompts, width, out)
 
         if errors:
-            out.append([("class:error", "  服务端错误:")])
+            out.append([("class:error", f"  {i18n.tr('服务端错误:')}")])
             for err_msg in errors:
                 out.extend(
                     _wrap_styled_fragments(
@@ -2031,14 +2093,14 @@ class GeminiTuiApp:
             cid = str(turn.get("conversation_id") or "")
             tel_badges = ga.format_telemetry_badges(turn.get("telemetry"))
             foot_parts = [model_lbl, effort_lbl, *tel_badges]
-            if elapsed > 0.0 or not model_lbl.startswith("历史记录"):
+            if elapsed > 0.0 or not is_hist_lbl:
                 foot_parts.append(f"{elapsed:.1f}s")
             if cid:
                 foot_parts.append(cid)
             if state_flag == "done":
                 mark = ("class:ok", "  ✓ ")
             elif state_flag == "cancelled":
-                mark = ("class:warn", "  ⊘ 已中断 · ")
+                mark = ("class:warn", f"  ⊘ {i18n.tr('已中断')} · ")
             else:
                 mark = ("class:error", "  ✗ ")
             out.extend(
@@ -2064,14 +2126,14 @@ class GeminiTuiApp:
                 qs = p.get("questions") or []
                 rows: list[StyleAndTextTuples] = []
                 for qi, q in enumerate(qs, 1):
-                    m_tag = " [多选]" if q.get("multi") else " [单选]"
+                    m_tag = f" {i18n.tr('[多选]')}" if q.get("multi") else f" {i18n.tr('[单选]')}"
                     rows.append([("class:picker.question", f"Q{qi}. {q.get('question', '')}"), ("class:meta", m_tag)])
                     for oi, opt in enumerate(q.get("options") or [], 1):
                         rows.append([("class:model", f"  [{oi}] "), ("class:text", str(opt.get("label", "")))])
-                rows.append([("class:meta", "按 Ctrl+P 或输入 /pick 打开交互选择面板作答")])
+                rows.append([("class:meta", i18n.tr("按 Ctrl+P 或输入 /pick 打开交互选择面板作答"))])
                 out.extend(
                     _render_rounded_box(
-                        f"❖ 交互选择（{len(qs)} 个问题）",
+                        i18n.tr(f"❖ 交互选择（{len(qs)} 个问题）"),
                         rows,
                         width,
                         border_style="class:picker.frame",
@@ -2084,19 +2146,22 @@ class GeminiTuiApp:
                 if p.get("warning"):
                     rows.append([("class:error", str(p["warning"]))])
                 for d in p.get("details") or []:
-                    rows.append([("class:picker.question", f"[{d.get('label', '详情')}]")])
+                    d_lbl = str(d.get("label") or "") or i18n.tr("详情")
+                    rows.append([("class:picker.question", f"[{d_lbl}]")])
                     for ln in str(d.get("content") or "").splitlines()[:24]:
                         rows.append([("class:code", ln)])
                     total_ln = len(str(d.get("content") or "").splitlines())
                     if total_ln > 24:
-                        rows.append([("class:meta", f"... (共 {total_ln} 行)")])
+                        rows.append([("class:meta", i18n.tr(f"... (共 {total_ln} 行)"))])
                 if p.get("footnote"):
                     rows.append([("class:meta", str(p["footnote"]))])
                 btn_lbls = "   ".join(f"[{i}] {o.get('label', '')}" for i, o in enumerate(p.get("options") or [], 1))
-                rows.append([("class:warn", f"可选操作: {btn_lbls}  (Ctrl+P 或 /pick 选择)")])
+                rows.append([("class:warn", i18n.tr("可选操作: __AGX_BTNS__  (Ctrl+P 或 /pick 选择)").replace("__AGX_BTNS__", btn_lbls))])
+                raw_ct = str(p.get("title") or "")
+                card_t = raw_ct if raw_ct else i18n.tr("操作确认")
                 out.extend(
                     _render_rounded_box(
-                        f"⚠ 操作确认 · {p.get('title') or '操作确认'}",
+                        i18n.tr("⚠ 操作确认 · __AGX_CT__").replace("__AGX_CT__", card_t),
                         rows,
                         width,
                         border_style="class:picker.frame.warn",
@@ -2110,10 +2175,10 @@ class GeminiTuiApp:
                     rows.append([("class:text", str(p["message"]))])
                 for oi, opt in enumerate(p.get("options") or [], 1):
                     rows.append([("class:model", f"[{oi}] "), ("class:text", str(opt.get("label", "")))])
-                rows.append([("class:meta", "按 Ctrl+P 或输入 /pick [编号] 快速发送")])
+                rows.append([("class:meta", i18n.tr("按 Ctrl+P 或输入 /pick [编号] 快速发送"))])
                 out.extend(
                     _render_rounded_box(
-                        "✦ 推荐后续方向",
+                        i18n.tr("✦ 推荐后续方向"),
                         rows,
                         width,
                         border_style="class:border",
@@ -2693,9 +2758,9 @@ class GeminiTuiApp:
             else:
                 err_msgs.append(str(err))
         if result.get("timed_out"):
-            err_msgs.append(f"流式连接连续 {self.timeout}s 无新帧响应超时（可用 /timeout <秒数> 调大）")
+            err_msgs.append(i18n.tr(f"流式连接连续 {self.timeout}s 无新帧响应超时（可用 /timeout <秒数> 调大）"))
         if not result.get("ok") and not result.get("cancelled") and not err_msgs:
-            detail = str(result.get("stderr_text") or result.get("raw_preview") or f"HTTP {result.get('http_status') or '无'}")
+            detail = str(result.get("stderr_text") or result.get("raw_preview") or f"HTTP {result.get('http_status') or i18n.tr('无')}")
             err_msgs.append(detail[:260])
         turn["errors"] = err_msgs
 
@@ -2991,6 +3056,7 @@ class GeminiTuiApp:
                     "/md [auto|plain|raw]     切换去 Markdown 清洗模式",
                     "/mode [http|webchannel]  切换上游 BG3 通道",
                     "/feature [auto|remy|janus|vesper|chat]  切换 Agent 子模式",
+                    "/lang [代码]             查看或热切界面语言（auto/en/zh-CN/zh-TW/ja/ko/es/fr/de）",
                     "/resume [关键字/链接]    弹出 Gemini 网页全部历史会话选择器（实时打字过滤）",
                     "/copy [code|编号]        复制最新回复或指定代码块（默认可直接鼠标拖选复制）",
                     "/export [路径]           导出当前会话为 0600 Markdown（提问支持 @文件路径 内联）",
@@ -3003,6 +3069,42 @@ class GeminiTuiApp:
                 ],
                 level="info",
             )
+            return True
+
+        if cmd_l in ("/lang", "/language"):
+            if not arg or arg.lower() in ("show", "list", "status"):
+                cur_lang, src = i18n.resolve_ui_lang_with_source()
+                raw_cfg = str(((uc.load_raw_disk_config().get("ui") or {}).get("lang")) or "auto")
+                lines = [
+                    i18n.tr(f"当前生效语言: {cur_lang} ({i18n.LANG_DISPLAY_NAMES.get(cur_lang, cur_lang)}) | 来源={src} | 配置项 ui.lang={raw_cfg}")
+                ]
+                for code in i18n.SUPPORTED_LANGS:
+                    mark = "✦" if (code == cur_lang and raw_cfg != "auto") or (code == "auto" and raw_cfg == "auto") else " "
+                    eff_note = f" -> {cur_lang}" if code == "auto" else ""
+                    lines.append(f"{mark} {code:8s}  {i18n.LANG_DISPLAY_NAMES.get(code, code)}{eff_note}")
+                self.add_notice("agx 界面语言设置 (CLI / TUI / MCP / 插件下拉菜单)", lines, level="info")
+                return True
+            if not i18n.is_valid_lang_choice(arg):
+                valid_s = ", ".join(i18n.SUPPORTED_LANGS)
+                self.add_notice(
+                    "参数错误",
+                    [i18n.tr(f"不支持的语言代码 `{arg}`。可选内置语言: {valid_s}")],
+                    level="warn",
+                )
+                return True
+            norm_code = i18n.normalize_lang_code(arg)
+            i18n.set_ui_lang(norm_code)
+            cfg_p, saved_val = uc.set_config_value("ui.lang", norm_code)
+            eff_now, _ = i18n.resolve_ui_lang_with_source()
+            disp = i18n.LANG_DISPLAY_NAMES.get(eff_now, eff_now)
+            self.flash(i18n.tr(f"✓ 已切换界面语言为 {saved_val} ({disp})"))
+            self.add_notice(
+                "agx 界面语言设置 (CLI / TUI / MCP / 插件下拉菜单)",
+                [i18n.tr(f"✓ 已切换界面语言为 {saved_val} ({disp}) ({cfg_p})")],
+                level="ok",
+            )
+            self.touch()
+            self.invalidate()
             return True
 
         if cmd_l in ("/gw", "/gateway"):
@@ -3447,7 +3549,11 @@ class GeminiTuiApp:
             http_status = str(res.get("http_status") or "无")
             convs = list(res.get("conversations") or [])
             lines = [
-                f"{c['id']}: {c['title']}{' [置顶]' if c.get('pinned') else ''}"
+                [
+                    ("class:meta", f"{c['id']}: "),
+                    ("class:text", str(c["title"])),
+                    *( [("class:warn", f" {i18n.tr('[置顶]')}")] if c.get("pinned") else [] ),
+                ]
                 for c in convs
             ]
             if not lines:
@@ -3565,15 +3671,18 @@ class GeminiTuiApp:
         turns = list(resolved.get("turns") or [])
         title_s = f" · {resolved['title']}" if resolved.get("title") else ""
         more_tip = "；如需拉取更早记录输入 /more 100" if len(turns) >= req_limit else ""
+        resumed_hdr = i18n.tr(f"已接续历史会话 {self.conv_id}__AGX_TITLE__").replace("__AGX_TITLE__", title_s)
         self.entries = [{"kind": "welcome"}]
-        self.add_notice(
-            f"已接续历史会话 {self.conv_id}{title_s}",
-            [
-                f"父坐标: requestId={self.parent_req_id or '-'} · responseId={self.parent_resp_id or '-'}",
-                f"已完整加载最近 {len(turns)} 轮历史对话（直接用触控板/滚轮或 ↑/↓ 向上滚动回看{more_tip}）",
+        self.entries.append({
+            "kind": "notice",
+            "title": resumed_hdr,
+            "raw_title": True,
+            "lines": [
+                i18n.tr(f"父坐标: requestId={self.parent_req_id or '-'} · responseId={self.parent_resp_id or '-'}"),
+                i18n.tr(f"已完整加载最近 {len(turns)} 轮历史对话（直接用触控板/滚轮或 ↑/↓ 向上滚动回看{more_tip}）"),
             ],
-            level="ok",
-        )
+            "level": "ok",
+        })
         for idx, t in enumerate(turns, 1):
             if t.get("user_text"):
                 self.entries.append({"kind": "user", "text": str(t["user_text"]), "time": f"历史 #{idx}"})
@@ -3723,8 +3832,10 @@ def run_tui(args: argparse.Namespace) -> int:
 
     if not state.get("logged_in") and not getattr(args, "allow_unauth", False):
         print(
-            "当前状态为未登录。请运行 `agx login` 自动扫描本机 Chrome 登录态（或复制浏览器 cURL 导入），"
-            "或传入 --allow-unauth 仅做协议层探活。",
+            i18n.tr(
+                "当前状态为未登录。请运行 `agx login` 自动扫描本机 Chrome 登录态（或复制浏览器 cURL 导入），"
+                "或传入 --allow-unauth 仅做协议层探活。"
+            ),
             file=sys.stderr,
         )
         return 1

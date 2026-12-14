@@ -32,6 +32,7 @@ from typing import Any, Callable
 
 import account_pool as ap
 import agx_cli as ga
+import i18n
 import model_bridge as mb
 
 DEFAULT_GW_HOST = "127.0.0.1"
@@ -3463,8 +3464,9 @@ def render_vertex_snippets(
     blocks: list[str] = []
 
     if lang in ("all", "openai"):
+        hdr_oai = i18n.tr("OpenAI 兼容接口 (Cursor / Cherry Studio / OpenCode / Codex `/model` 直选 - curl):")
         blocks.append(
-            "OpenAI 兼容接口 (Cursor / Cherry Studio / OpenCode / Codex `/model` 直选 - curl):\n"
+            f"{hdr_oai}\n"
             f'curl -sS -N -X POST "{urls["openai_base_url"]}/chat/completions" \\\n'
             f'  -H "Authorization: Bearer {key_display}" \\\n'
             '  -H "Content-Type: application/json" \\\n'
@@ -3472,8 +3474,9 @@ def render_vertex_snippets(
         )
 
     if lang in ("all", "anthropic"):
+        hdr_ant = i18n.tr("Anthropic 兼容接口 (Claude Code `/model` 直选 - curl):")
         blocks.append(
-            "Anthropic 兼容接口 (Claude Code `/model` 直选 - curl):\n"
+            f"{hdr_ant}\n"
             f'curl -sS -N -X POST "{urls["anthropic_base_url"]}/v1/messages" \\\n'
             f'  -H "x-api-key: {key_display}" \\\n'
             '  -H "anthropic-version: 2023-06-01" \\\n'
@@ -3482,24 +3485,27 @@ def render_vertex_snippets(
         )
 
     if lang in ("all", "curl"):
+        hdr_v1 = i18n.tr("Vertex AI REST (Project/Location 流式 SSE - curl):")
         blocks.append(
-            "Vertex AI REST (Project/Location 流式 SSE - curl):\n"
+            f"{hdr_v1}\n"
             f'curl -sS -N -X POST "{urls["vertex_project_base"]}/publishers/google/models/{mdl}:streamGenerateContent?alt=sse" \\\n'
             f'  -H "x-goog-api-key: {key_display}" \\\n'
             '  -H "Content-Type: application/json" \\\n'
             '  -d \'{"contents":[{"role":"user","parts":[{"text":"你好，用一句话介绍自己"}]}],'
             '"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH","includeThoughts":true}}}\''
         )
+        hdr_v2 = i18n.tr("Vertex AI Express Mode (非流式 JSON - curl):")
         blocks.append(
-            "Vertex AI Express Mode (非流式 JSON - curl):\n"
+            f"{hdr_v2}\n"
             f'curl -sS -X POST "{urls["vertex_express_base"]}/models/{mdl}:generateContent?key={key_display}" \\\n'
             '  -H "Content-Type: application/json" \\\n'
             '  -d \'{"contents":[{"role":"user","parts":[{"text":"1+1=?"}]}]}\''
         )
 
     if lang in ("all", "python"):
+        hdr_py = i18n.tr("Python 官方 google-genai SDK (Vertex AI 模式):")
         blocks.append(
-            "Python 官方 google-genai SDK (Vertex AI 模式):\n"
+            f"{hdr_py}\n"
             "from google import genai\n"
             "from google.genai import types\n\n"
             "client = genai.Client(\n"
@@ -3518,8 +3524,9 @@ def render_vertex_snippets(
         )
 
     if lang in ("all", "node"):
+        hdr_node = i18n.tr("Node.js 官方 @google/genai SDK (Vertex AI 模式):")
         blocks.append(
-            "Node.js 官方 @google/genai SDK (Vertex AI 模式):\n"
+            f"{hdr_node}\n"
             'import { GoogleGenAI } from "@google/genai";\n\n'
             "const ai = new GoogleGenAI({\n"
             "  vertexai: true,\n"
@@ -3531,8 +3538,9 @@ def render_vertex_snippets(
         )
 
     if lang in ("all", "env"):
+        hdr_env = i18n.tr(f"Shell 环境变量 (source {_gw_env_file()} 后可直接零参数使用 google-genai SDK):")
         blocks.append(
-            "Shell 环境变量 (source " + str(_gw_env_file()) + " 后可直接零参数使用 google-genai SDK):\n"
+            f"{hdr_env}\n"
             'export GOOGLE_GENAI_USE_VERTEXAI="true"\n'
             f'export GOOGLE_API_KEY="{key_display}"\n'
             f'export GOOGLE_VERTEX_BASE_URL="{urls["base_url"]}"\n'
@@ -3558,17 +3566,18 @@ def _format_gateway_card_text(
     st = state if state is not None else ga.load_state()
     models = [m["baseModelId"] for m in build_vertex_model_catalog(st)[:6]]
     sel_slugs = [slug for slug, _d, _desc, _c in mb.build_account_selector_models(st)[:6]]
+    run_lbl = i18n.tr("运行中") if running else i18n.tr("未运行")
     lines = [
-        f"网关状态: {'运行中' if running else '未运行'} (bind={urls['bind_host']}:{urls['port']})",
-        f"OpenAI Base URL:    {urls['openai_base_url']}  (Cursor / Cherry Studio / OpenCode / Codex 模型选择器)",
-        f"Anthropic Base URL: {urls['anthropic_base_url']}  (Claude Code `/model` 切换)",
-        f"Gemini / Vertex:    {urls['base_url']}  (Antigravity CLI `agx launch agy` / google-genai SDK)",
+        i18n.tr(f"网关状态: {run_lbl} (bind={urls['bind_host']}:{urls['port']})"),
+        i18n.tr(f"OpenAI Base URL:    {urls['openai_base_url']}  (Cursor / Cherry Studio / OpenCode / Codex 模型选择器)"),
+        i18n.tr(f"Anthropic Base URL: {urls['anthropic_base_url']}  (Claude Code `/model` 切换)"),
+        i18n.tr(f"Gemini / Vertex:    {urls['base_url']}  (Antigravity CLI `agx launch agy` / google-genai SDK)"),
         f"Vertex Project URL: {urls['vertex_project_base']}",
         f"API Key:            {key_str}",
-        f"支持鉴权方式:        Authorization: Bearer <key> | x-api-key | x-goog-api-key | ?key=",
-        f"支持协议接口:        /v1/models | /v1/chat/completions | /v1/responses | /v1/messages | :generateContent (+双向工具调用)",
-        f"当前账号可选模型:    {', '.join(sel_slugs or models[:5])}",
-        f"配置文件:           {_gw_config_file()} (0600) | {_gw_env_file()} (0600)",
+        i18n.tr("支持鉴权方式:        Authorization: Bearer <key> | x-api-key | x-goog-api-key | ?key="),
+        i18n.tr("支持协议接口:        /v1/models | /v1/chat/completions | /v1/responses | /v1/messages | :generateContent (+双向工具调用)"),
+        i18n.tr(f"当前账号可选模型:    {', '.join(sel_slugs or models[:5])}"),
+        i18n.tr(f"配置文件:           {_gw_config_file()} (0600) | {_gw_env_file()} (0600)"),
     ]
     return "\n".join(lines)
 
@@ -3593,19 +3602,19 @@ def handle_inline_gateway_command(
             name = parts[2] if len(parts) > 2 else ""
             style = "aiza" if "--aiza" in parts else "vertex"
             cfg, rec = create_api_key(name=name, style=style)
-            return f"已生成新 Vertex API Key ({rec['id']} / {rec['name']}):\n{rec['key']}\nBase URL: {build_gateway_urls(cfg)['base_url']}"
+            return i18n.tr(f"已生成新 Vertex API Key ({rec['id']} / {rec['name']}):\n{rec['key']}\nBase URL: {build_gateway_urls(cfg)['base_url']}")
         if action == "rotate":
             cfg, rec = rotate_api_key()
-            return f"已轮换主 Vertex API Key ({rec['id']}):\n{rec['key']}\nBase URL: {build_gateway_urls(cfg)['base_url']}"
+            return i18n.tr(f"已轮换主 Vertex API Key ({rec['id']}):\n{rec['key']}\nBase URL: {build_gateway_urls(cfg)['base_url']}")
         cfg, _, _ = ensure_gateway_config()
-        return f"当前 Vertex API Key:\n{get_primary_api_key(cfg)}\nBase URL: {build_gateway_urls(cfg)['base_url']}"
+        return i18n.tr(f"当前 Vertex API Key:\n{get_primary_api_key(cfg)}\nBase URL: {build_gateway_urls(cfg)['base_url']}")
     if sub in ("snippet", "code"):
         lang = parts[1].lower() if len(parts) > 1 else "all"
         cfg, _, _ = ensure_gateway_config()
         return render_vertex_snippets(cfg, state=st, lang=lang, show_secrets=True)
     if sub == "start":
         cfg, _, _ = ensure_gateway_config()
-        return (
+        return i18n.tr(
             "经典行式 REPL 不托管后台服务；请在全屏 TUI (`agx`) 中运行 `/gw start`，"
             f"或在终端执行 `agx gateway start`（默认端口 {cfg.get('port', DEFAULT_GW_PORT)}）。"
         )
@@ -3629,6 +3638,36 @@ def _read_pid_file() -> int | None:
 
 
 def _is_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            open_proc = kernel32.OpenProcess
+            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_proc.restype = wintypes.HANDLE
+            get_exit = kernel32.GetExitCodeProcess
+            get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            get_exit.restype = wintypes.BOOL
+            close_h = kernel32.CloseHandle
+            close_h.argtypes = [wintypes.HANDLE]
+            close_h.restype = wintypes.BOOL
+
+            handle = open_proc(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = wintypes.DWORD(0)
+                if not get_exit(handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) == 259
+            finally:
+                close_h(handle)
+        except Exception:  # noqa: BLE001
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -3638,6 +3677,37 @@ def _is_pid_alive(pid: int) -> bool:
 
 def _is_gateway_pid(pid: int) -> bool:
     """检查目标 PID 是否属于本工具的 Vertex 网关进程（防止 PID 复用误杀无关进程）。"""
+    if sys.platform == "win32":
+        if not _is_pid_alive(pid):
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            open_proc = k32.OpenProcess
+            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_proc.restype = wintypes.HANDLE
+            query_img = k32.QueryFullProcessImageNameW
+            query_img.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+            query_img.restype = wintypes.BOOL
+            close_h = k32.CloseHandle
+            close_h.argtypes = [wintypes.HANDLE]
+            close_h.restype = wintypes.BOOL
+            handle = open_proc(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                buf_len = wintypes.DWORD(1024)
+                buf = ctypes.create_unicode_buffer(1024)
+                if not query_img(handle, 0, buf, ctypes.byref(buf_len)):
+                    return False
+                exe_name = Path(buf.value).name.lower()
+                return "python" in exe_name or "agx" in exe_name
+            finally:
+                close_h(handle)
+        except Exception:  # noqa: BLE001
+            return False
     try:
         proc = subprocess.run(
             ["ps", "-p", str(pid), "-o", "command="],
@@ -3799,15 +3869,23 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
         log_path = _gw_log_file()
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.chmod(log_path, 0o600)
+        try:
+            os.chmod(log_path, 0o600)
+        except OSError:
+            pass
+        popen_extra: dict[str, Any] = (
+            {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+            if sys.platform == "win32"
+            else {"start_new_session": True}
+        )
         with os.fdopen(log_fd, "ab") as log_fh:
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=log_fh,
-                start_new_session=True,
                 env=dict(os.environ),
+                **popen_extra,
             )
         ga.write_secret_file(_gw_pid_file(), f"{proc.pid}\n")
 
@@ -3934,7 +4012,7 @@ def _cmd_gw_stop(args: argparse.Namespace) -> int:
         time.sleep(0.1)
     if _is_pid_alive(pid):
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         except OSError:
             pass
         for _ in range(10):
@@ -3965,12 +4043,12 @@ def _cmd_gw_status(args: argparse.Namespace) -> int:
     print(pal.header("Vertex AI 兼容网关状态"))
     print(_format_gateway_card_text(cfg, running=(health is not None), show_secrets=bool(args.show_secrets)))
     if pid_alive:
-        print(f"后台进程 PID:        {pid}")
+        print(i18n.tr(f"后台进程 PID:        {pid}"))
     if health:
-        print(f"健康探活:           {pal.ok('正常')} (uptime={health.get('uptimeSeconds', 0)}s, backendLoggedIn={health.get('loggedIn')})")
+        print(i18n.tr(f"健康探活:           {pal.ok('正常')} (uptime={health.get('uptimeSeconds', 0)}s, backendLoggedIn={health.get('loggedIn')})"))
     keys = cfg.get("keys") or []
     enabled_cnt = sum(1 for k in keys if isinstance(k, dict) and k.get("enabled", True))
-    print(f"API Key 数量:       共 {len(keys)} 个（已启用 {enabled_cnt} 个）")
+    print(i18n.tr(f"API Key 数量:       共 {len(keys)} 个（已启用 {enabled_cnt} 个）"))
     return 0
 
 
@@ -3991,7 +4069,7 @@ def _cmd_gw_key(args: argparse.Namespace) -> int:
         return 0
     if action == "revoke":
         if not args.target:
-            print("请提供要吊销的 Key ID、名称或前缀。", file=sys.stderr)
+            print(i18n.tr("请提供要吊销的 Key ID、名称或前缀。"), file=sys.stderr)
             return 1
         _, matched = revoke_api_key(args.target)
         if matched is None:

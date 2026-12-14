@@ -74,6 +74,7 @@ agx launch claude                                # Session isolée Claude Code /
 agx                                              # TUI plein écran (défilement pavé tactile DECSET 1007 + copie souris + tok/s en direct)
 agx resume [mot-clé]                             # Reprendre 40 à 200 tours d'historique web (/more + renouvellement auto Chrome)
 agx chat "Audite @src/mcp_http.py"               # CLI direct (@file joint un texte; --output-format json)
+agx lang fr                                      # Changer la langue de l'interface (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang)
 ```
 
 | Protection | Garantie |

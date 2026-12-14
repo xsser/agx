@@ -21,7 +21,10 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: POSIX-only module
+    import agx_fcntl_win as fcntl  # type: ignore[no-redef]
 import hashlib
 import hmac
 import http.server
@@ -46,6 +49,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import agx_cli as ga
+import i18n
 import mcp_server as ms
 
 DEFAULT_MCP_HTTP_HOST = "127.0.0.1"
@@ -291,13 +295,13 @@ def parse_ttl_string(raw_ttl: str) -> int:
     s = str(raw_ttl or "30m").strip().lower()
     m = re.fullmatch(r"(\d+)\s*([smhd]?)", s)
     if not m:
-        raise ValueError(f"无效的 TTL 格式: {raw_ttl!r}（示例: 15m, 2h, 1d, 600s）")
+        raise ValueError(i18n.tr(f"无效的 TTL 格式: {raw_ttl!r}（示例: 15m, 2h, 1d, 600s）"))
     num = int(m.group(1))
     unit = m.group(2) or "s"
     mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
     sec = num * mult
     if not (60 <= sec <= 30 * 86400):
-        raise ValueError("令牌有效期必须在 60 秒（1m）至 30 天（30d）之间。")
+        raise ValueError(i18n.tr("令牌有效期必须在 60 秒（1m）至 30 天（30d）之间。"))
     return sec
 
 
@@ -310,14 +314,14 @@ def issue_ephemeral_token(
 ) -> dict[str, Any]:
     """签发无状态 HMAC-SHA256 防篡改限时子令牌 (`agt1.<payload>.<sig>`)。"""
     if scope not in ("readonly", "full"):
-        raise ValueError("scope 仅支持 'readonly' 或 'full'。")
+        raise ValueError(i18n.tr("scope 仅支持 'readonly' 或 'full'。"))
     norm_cidr = ""
     if cidr and cidr.strip():
         net = ipaddress.ip_network(cidr.strip(), strict=False)
         norm_cidr = str(net)
     signing_secret = str(cfg.get("signing_secret") or "")
     if not signing_secret:
-        raise RuntimeError("配置缺少 signing_secret，请先运行 `agx mcp-http init`。")
+        raise RuntimeError(i18n.tr("配置缺少 signing_secret，请先运行 `agx mcp-http init`。"))
 
     now = int(time.time())
     exp = now + int(ttl_seconds)
@@ -353,7 +357,7 @@ def issue_ephemeral_token(
 def revoke_token_jti(jti: str) -> dict[str, Any]:
     clean = str(jti or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{6,32}", clean):
-        raise ValueError("无效的令牌 JTI（应为 6-32 位十六进制字符串）。")
+        raise ValueError(i18n.tr("无效的令牌 JTI（应为 6-32 位十六进制字符串）。"))
     with _cfg_flock():
         cfg, _ = ensure_mcp_http_config()
         rev = [str(x).lower() for x in (cfg.get("revoked_jtis") or []) if str(x)]
@@ -537,7 +541,7 @@ class McpSessionStore:
         with self._lock:
             self._evict_expired_unlocked(now)
             if len(self._sessions) >= self.max_sessions:
-                raise OverflowError("活跃 MCP 会话数已达安全上限。")
+                raise OverflowError(i18n.tr("活跃 MCP 会话数已达安全上限。"))
             sid = secrets.token_urlsafe(24)
             sess = {
                 "session_id": sid,
@@ -1116,8 +1120,36 @@ def _read_daemon_pid() -> int:
 
 
 def _is_mcp_http_pid_alive(pid: int) -> bool:
-    if pid <= 1:
+    if not isinstance(pid, int) or pid <= 1:
         return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            open_proc = kernel32.OpenProcess
+            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_proc.restype = wintypes.HANDLE
+            get_exit = kernel32.GetExitCodeProcess
+            get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            get_exit.restype = wintypes.BOOL
+            close_h = kernel32.CloseHandle
+            close_h.argtypes = [wintypes.HANDLE]
+            close_h.restype = wintypes.BOOL
+
+            handle = open_proc(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = wintypes.DWORD(0)
+                if not get_exit(handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) == 259
+            finally:
+                close_h(handle)
+        except Exception:  # noqa: BLE001
+            return False
     try:
         os.kill(pid, 0)
     except OSError:
@@ -1178,9 +1210,10 @@ def render_caddy_snippet(cfg: dict[str, Any]) -> str:
     port = int(cfg.get("port") or _default_mcp_http_port())
     sec = str(cfg.get("path_secret") or "")
     upstream_note = _configured_reverse_proxy_upstream(cfg)
-    hdr_note = f"（与本地反向代理 {upstream_note} 共享入口）" if upstream_note else "（可嵌入任意现有 Caddyfile 站点块）"
+    hdr_note = i18n.tr(f"（与本地反向代理 {upstream_note} 共享入口）") if upstream_note else i18n.tr("（可嵌入任意现有 Caddyfile 站点块）")
+    comment_line = i18n.tr(f"# 将此无缓冲路由块加入你的 Caddyfile{hdr_note}")
     return (
-        f"# 将此无缓冲路由块加入你的 Caddyfile{hdr_note}\n"
+        f"{comment_line}\n"
         f"handle /{sec}/* {{\n"
         f"    reverse_proxy 127.0.0.1:{port} {{\n"
         f"        flush_interval -1\n"
@@ -1272,11 +1305,14 @@ def run_foreground_server(
         if host not in ("127.0.0.1", "::1", "localhost"):
             print(p.warn(f"安全警告: 当前监听非回环地址 {host}:{actual_port}，建议仅监听 127.0.0.1 并经 Tailscale Funnel 暴露 HTTPS。"))
         print(p.ok(f"加固型远程 HTTP MCP 网关已启动 ({host}:{actual_port})"))
-        print(f"本地 Streamable HTTP: {p.model(urls['local_mcp'])}")
-        print(f"公网 Tailscale 端点:  {p.model(urls['public_mcp'])}")
+        print(i18n.tr(f"本地 Streamable HTTP: {p.model(urls['local_mcp'])}"))
+        print(i18n.tr(f"公网 Tailscale 端点:  {p.model(urls['public_mcp'])}"))
+        idle_disp = idle_min or i18n.tr("关闭")
         print(
-            f"安全防线: 192-bit 隐藏路径 | HMAC 限时令牌 | Fail2Ban({FAIL2BAN_MAX_FAILURES}次/{int(FAIL2BAN_BAN_SECONDS//60)}m封禁) | "
-            f"Origin 隔离 | 只读={cfg.get('read_only')} | 空闲熔断={idle_min or '关闭'}m"
+            i18n.tr(
+                f"安全防线: 192-bit 隐藏路径 | HMAC 限时令牌 | Fail2Ban({FAIL2BAN_MAX_FAILURES}次/{int(FAIL2BAN_BAN_SECONDS//60)}m封禁) | "
+                f"Origin 隔离 | 只读={cfg.get('read_only')} | 空闲熔断={idle_disp}m"
+            )
         )
         print(p.meta("提示: 在另一终端运行 `agx mcp-http token --ttl 30m` 签发短期云端接入令牌；按 Ctrl+C 停止。"), flush=True)
 
@@ -1313,19 +1349,23 @@ def _print_status_card(cfg: dict[str, Any], *, show_secrets: bool, pal: Any) -> 
     }
 
     print(pal.header("agx 加固型远程 HTTP MCP 网关状态"))
-    badge = pal.ok(f"运行中 (PID={pid or '外部'})") if running else pal.warn("未启动")
-    print(f"运行状态:     {badge} | 绑定={cfg['host']}:{cfg['port']}")
-    print(f"安全策略:     只读模式={'开启' if cfg.get('read_only') else '关闭'} | URL传参={'仅限短期子令牌' if cfg.get('allow_query_token') else '禁用(仅Header)'} | 空闲熔断={cfg.get('idle_timeout_minutes') or '关闭'} 分钟")
-    print(f"隐藏路径前缀: /{sec_disp}")
-    print(f"主 Bearer Key:{key_disp}  (建议仅本机管理用，给云端请用 `agx mcp-http token --ttl 30m` 签发短期令牌)")
-    print(f"本地 MCP URL: {pal.model(display_urls['local_mcp'])}")
-    print(f"公网 MCP URL: {pal.model(display_urls['public_mcp'])}")
+    pid_disp = pid or i18n.tr("外部")
+    badge = pal.ok(f"运行中 (PID={pid_disp})") if running else pal.warn("未启动")
+    ro_disp = i18n.tr("开启") if cfg.get("read_only") else i18n.tr("关闭")
+    qt_disp = i18n.tr("仅限短期子令牌") if cfg.get("allow_query_token") else i18n.tr("禁用(仅Header)")
+    idle_s = cfg.get("idle_timeout_minutes") or i18n.tr("关闭")
+    print(i18n.tr(f"运行状态:     {badge} | 绑定={cfg['host']}:{cfg['port']}"))
+    print(i18n.tr(f"安全策略:     只读模式={ro_disp} | URL传参={qt_disp} | 空闲熔断={idle_s} 分钟"))
+    print(i18n.tr(f"隐藏路径前缀: /{sec_disp}"))
+    print(i18n.tr(f"主 Bearer Key:{key_disp}  (建议仅本机管理用，给云端请用 `agx mcp-http token --ttl 30m` 签发短期令牌)"))
+    print(i18n.tr(f"本地 MCP URL: {pal.model(display_urls['local_mcp'])}"))
+    print(i18n.tr(f"公网 MCP URL: {pal.model(display_urls['public_mcp'])}"))
     if health:
-        print(f"实时会话/封禁: 活跃会话={health.get('active_sessions', 0)} | 当前封禁IP={health.get('active_bans', 0)}")
+        print(i18n.tr(f"实时会话/封禁: 活跃会话={health.get('active_sessions', 0)} | 当前封禁IP={health.get('active_bans', 0)}"))
     print(pal.meta("Tailscale Funnel 受控路径挂载（独立子路径映射，不影响本机其他端口服务）:"))
     cmd_Preview = f_cmds["funnel_path_on"] if show_secrets else f_cmds["funnel_path_on"].replace(cfg["path_secret"], sec_disp)
-    print(f"  开启: {cmd_Preview}")
-    print(f"  关闭: {f_cmds['funnel_all_off']}")
+    print(i18n.tr(f"  开启: {cmd_Preview}"))
+    print(i18n.tr(f"  关闭: {f_cmds['funnel_all_off']}"))
     if not show_secrets:
         print(pal.meta("（追加 --show-secrets 查看完整隐藏路径与主密钥，或直接运行 `agx mcp-http token` 生成完整云端连接串）"))
 
@@ -1388,19 +1428,34 @@ def cmd_mcp_http(args: argparse.Namespace) -> int:
         lp = _log_file()
         lp.parent.mkdir(parents=True, exist_ok=True)
         log_fd = os.open(str(lp), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.chmod(lp, 0o600)
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_fd,
-                stderr=log_fd,
-                start_new_session=True,
-                close_fds=True,
-                env={**os.environ, "AGX_HOME": str(ga.BASE_DIR)},
-            )
-        finally:
-            os.close(log_fd)
+            os.chmod(lp, 0o600)
+        except OSError:
+            pass
+        if sys.platform == "win32":
+            with os.fdopen(log_fd, "ab") as log_fh:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=log_fh,
+                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
+                    close_fds=True,
+                    env={**os.environ, "AGX_HOME": str(ga.BASE_DIR)},
+                )
+        else:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fd,
+                    stderr=log_fd,
+                    start_new_session=True,
+                    close_fds=True,
+                    env={**os.environ, "AGX_HOME": str(ga.BASE_DIR)},
+                )
+            finally:
+                os.close(log_fd)
 
         deadline = time.monotonic() + 5.0
         ready = False
@@ -1459,15 +1514,15 @@ def cmd_mcp_http(args: argparse.Namespace) -> int:
             return 0
 
         print(pal.header("已签发限时受控 MCP 接入令牌（发给云端使用，到期自动失效）"))
-        print(f"令牌 ID (JTI): {pal.meta(tok_info['jti'])}  (可随时用 `agx mcp-http revoke {tok_info['jti']}` 提前吊销)")
-        print(f"权限范围:      {pal.model(tok_info['scope'])} | 过期时间(UTC): {pal.warn(tok_info['expires_at_utc'])} (TTL={args.ttl})")
+        print(i18n.tr(f"令牌 ID (JTI): {pal.meta(tok_info['jti'])}  (可随时用 `agx mcp-http revoke {tok_info['jti']}` 提前吊销)"))
+        print(i18n.tr(f"权限范围:      {pal.model(tok_info['scope'])} | 过期时间(UTC): {pal.warn(tok_info['expires_at_utc'])} (TTL={args.ttl})"))
         if tok_info["cidr"]:
-            print(f"绑定来源网段:  {pal.model(tok_info['cidr'])}")
+            print(i18n.tr(f"绑定来源网段:  {pal.model(tok_info['cidr'])}"))
         print(f"Streamable MCP:{pal.model(pub_mcp)}")
         print(f"Legacy SSE:    {pal.model(urls['public_sse'])}")
         print(f"Bearer Token:  {pal.ok(tok_info['token'])}")
         if query_url:
-            print(f"单 URL 接入串: {pal.model(query_url)}")
+            print(i18n.tr(f"单 URL 接入串: {pal.model(query_url)}"))
         print(pal.meta("\n云端/远程 curl 连通性实测命令:"))
         print(
             f"curl -sS -X POST '{pub_mcp}' \\\n"
@@ -1500,14 +1555,14 @@ def cmd_mcp_http(args: argparse.Namespace) -> int:
         cmds = render_funnel_commands(cfg)
         if sub_f == "cmd":
             print(pal.header("Tailscale Funnel 受控暴露命令（按需执行，平时不用随时 off）"))
-            print(f"# 1. 挂载隐藏 MCP 子路径到 127.0.0.1:{cfg['port']}（与其他本地服务零端口冲突）:")
+            print(i18n.tr(f"# 1. 挂载隐藏 MCP 子路径到 127.0.0.1:{cfg['port']}（与其他本地服务零端口冲突）:"))
             print(cmds["funnel_path_on"])
             if cmds.get("funnel_root_upstream_on"):
-                print(f"\n# 2. 可选：将根路径 / 指向已配置的本地反向代理 ({_configured_reverse_proxy_upstream(cfg)}):")
+                print(i18n.tr(f"\n# 2. 可选：将根路径 / 指向已配置的本地反向代理 ({_configured_reverse_proxy_upstream(cfg)}):"))
                 print(cmds["funnel_root_upstream_on"])
-                print("\n# 3. 联调结束后一键关闭全部公网暴露（域名永久保留）:")
+                print(i18n.tr("\n# 3. 联调结束后一键关闭全部公网暴露（域名永久保留）:"))
             else:
-                print("\n# 2. 联调结束后一键关闭全部公网暴露（域名永久保留）:")
+                print(i18n.tr("\n# 2. 联调结束后一键关闭全部公网暴露（域名永久保留）:"))
             print(cmds["funnel_all_off"])
             return 0
         if sub_f == "status":

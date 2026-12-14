@@ -74,6 +74,7 @@ agx launch claude                                # 零污染隔離啟動 Claude 
 agx                                              # 全螢幕 TUI (觸控板 DECSET 1007 捲動歷史 + 滑鼠左鍵直接拖選複製程式碼 + 即時 tok/s)
 agx resume [關鍵字]                               # 免傳 ID 搜尋接續 40~200 輪網頁對話 (/more 拉取更早歷史，Cookie 過期自動從 Chrome 續期)
 agx chat "審閱 @src/mcp_http.py"                  # 單輪 CLI (@file 內嵌文字; --output-format json)
+agx lang zh-TW                                   # 切換介面語言 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; 支援 --lang 與 /lang 即時切換)
 ```
 
 | 防護層 | 安全保證 |

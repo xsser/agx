@@ -74,6 +74,7 @@ agx launch claude                                # Sesión aislada de Claude Cod
 agx                                              # TUI a pantalla completa (scroll por trackpad + arrastrar para copiar + tok/s en vivo)
 agx resume [filtro]                              # Buscar y retomar 40-200 turnos web (/more y autorrenovación de sesión desde Chrome)
 agx chat "Revisa @src/mcp_http.py"               # CLI directo (@file adjunta texto; --output-format json)
+agx lang es                                      # Cambiar idioma de interfaz (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang)
 ```
 
 | Capa | Garantía |

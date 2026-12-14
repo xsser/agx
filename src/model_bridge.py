@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import agx_cli as ga
+import i18n
 
 
 # 离线/冷启动回退预设目录（当已同步账号 otAQ7b `available_models` 时，优先按当前账号真实拥有的模型动态生成选择器条目）
@@ -1331,7 +1332,7 @@ def apply_opencode_config(base_url: str, api_key: str, *, remove: bool = False, 
         if raw:
             loaded = json.loads(raw)
             if not isinstance(loaded, dict):
-                raise ValueError(f"{target} 顶层不是 JSON 对象，已中止写入。")
+                raise ValueError(i18n.tr(f"{target} 顶层不是 JSON 对象，已中止写入。"))
             data = loaded
 
     providers = data.get("provider")
@@ -1399,7 +1400,7 @@ def apply_codex_config(base_url: str, *, remove: bool = False, cfg_path: Path | 
         return target, existing_bak, False
 
     if re.search(r"^\s*\[(?:model_providers|profiles)\.agx\]\s*$", cleaned, flags=re.MULTILINE):
-        raise ValueError(f"{target} 中已存在手工编写的 [model_providers.agx] 或 [profiles.agx]，为避免覆盖未自动改写。")
+        raise ValueError(i18n.tr(f"{target} 中已存在手工编写的 [model_providers.agx] 或 [profiles.agx]，为避免覆盖未自动改写。"))
 
     bak = _backup_file_0600(target, skip_if_exists=already_managed)
     sep = "" if (not cleaned or cleaned.endswith("\n\n")) else ("\n" if cleaned.endswith("\n") else "\n\n")
@@ -1425,40 +1426,50 @@ def render_connect_guide(
 
     if target in ("all", "cursor", "cherry-studio"):
         sections.append(
-            "Cursor / Cline / Roo Code / Cherry Studio / Chatbox / LobeChat (底部模型选择器直选):\n"
-            "  协议类型:          OpenAI Compatible (兼容 DeepSeek-R1 reasoning_content 思考流)\n"
-            f"  Base URL:          {v1_url}\n"
-            f"  API Key:           {key_disp}\n"
-            f"  当前账号可选模型:   {dyn_ids}"
+            i18n.tr(
+                "Cursor / Cline / Roo Code / Cherry Studio / Chatbox / LobeChat (底部模型选择器直选):\n"
+                "  协议类型:          OpenAI Compatible (兼容 DeepSeek-R1 reasoning_content 思考流)\n"
+                f"  Base URL:          {v1_url}\n"
+                f"  API Key:           {key_disp}\n"
+                f"  当前账号可选模型:   {dyn_ids}"
+            )
         )
 
     if target in ("all", "opencode"):
         sections.append(
-            "OpenCode (`/models` 菜单与现有提供商并排热切):\n"
-            "  一键写入配置:      agx connect opencode --write\n"
-            "  回滚移除配置:      agx connect opencode --remove\n"
-            f"  使用方式:          启动 `opencode` 后输入 `/models`，直接选择 `agx · {flagship_disp}`"
+            i18n.tr(
+                "OpenCode (`/models` 菜单与现有提供商并排热切):\n"
+                "  一键写入配置:      agx connect opencode --write\n"
+                "  回滚移除配置:      agx connect opencode --remove\n"
+                f"  使用方式:          启动 `opencode` 后输入 `/models`，直接选择 `agx · {flagship_disp}`"
+            )
         )
 
     if target in ("all", "codex"):
         sections.append(
-            "Codex CLI (`/model` 切换 + Responses API 工具调用):\n"
-            "  零配置临时启动:    agx launch codex\n"
-            "  持久化写入 profile: agx connect codex --write  (随后用 `AGX_API_KEY=... codex -p agx` 启动)"
+            i18n.tr(
+                "Codex CLI (`/model` 切换 + Responses API 工具调用):\n"
+                "  零配置临时启动:    agx launch codex\n"
+                "  持久化写入 profile: agx connect codex --write  (随后用 `AGX_API_KEY=... codex -p agx` 启动)"
+            )
         )
 
     if target in ("all", "claude"):
         sections.append(
-            "Claude Code (`/model` 切换 Opus=4 Carbon Max / Sonnet=4 Neon XHigh / Haiku=4 Hydrogen):\n"
-            "  零污染隔离启动:    agx launch claude   (独立隔离目录，不影响主账号 `~/.claude` 官方订阅登录态)\n"
-            f"  手动环境变量:      ANTHROPIC_BASE_URL={base_url} ANTHROPIC_AUTH_TOKEN={key_disp} claude"
+            i18n.tr(
+                "Claude Code (`/model` 切换 Opus=4 Carbon Max / Sonnet=4 Neon XHigh / Haiku=4 Hydrogen):\n"
+                "  零污染隔离启动:    agx launch claude   (独立隔离目录，不影响主账号 `~/.claude` 官方订阅登录态)\n"
+                f"  手动环境变量:      ANTHROPIC_BASE_URL={base_url} ANTHROPIC_AUTH_TOKEN={key_disp} claude"
+            )
         )
 
     if target in ("all", "agy"):
         sections.append(
-            "Antigravity CLI (`agy` 单会话接管 `/model`):\n"
-            "  零污染隔离启动:    agx launch agy      (通过 `--settings '{\"modelProvider\":\"gemini\"}'` 单会话指向本地网关，不改 settings.json)\n"
-            f"  手动环境变量:      GOOGLE_GEMINI_BASE_URL={base_url} GEMINI_API_KEY={key_disp} agy --settings '{{\"modelProvider\":\"gemini\"}}'"
+            i18n.tr(
+                "Antigravity CLI (`agy` 单会话接管 `/model`):\n"
+                "  零污染隔离启动:    agx launch agy      (通过 `--settings '{\"modelProvider\":\"gemini\"}'` 单会话指向本地网关，不改 settings.json)\n"
+                f"  手动环境变量:      GOOGLE_GEMINI_BASE_URL={base_url} GEMINI_API_KEY={key_disp} agy --settings '{{\"modelProvider\":\"gemini\"}}'"
+            )
         )
 
     return "\n\n".join(sections)
@@ -1506,7 +1517,7 @@ def _ensure_daemon_gateway_running(vg_mod: Any, pal: ga.AnsiPalette) -> tuple[di
     )
     rc = vg_mod._cmd_gw_start(ns)
     if rc != 0:
-        raise RuntimeError(f"无法自动拉起本地网关 ({urls['base_url']})，请先运行 `agx gateway start` 排查端口占用。")
+        raise RuntimeError(i18n.tr(f"无法自动拉起本地网关 ({urls['base_url']})，请先运行 `agx gateway start` 排查端口占用。"))
     cfg = vg_mod.load_gateway_config() or cfg
     urls = vg_mod.build_gateway_urls(cfg)
     api_key = vg_mod.get_primary_api_key(cfg)
@@ -1556,7 +1567,7 @@ def build_launch_command_and_env(
     if target == "agy":
         bin_path = _resolve_real_binary("agy")
         if not bin_path:
-            raise FileNotFoundError("未在 PATH 中找到 `agy` (Antigravity CLI)。")
+            raise FileNotFoundError(i18n.tr("未在 PATH 中找到 `agy` (Antigravity CLI)。"))
         env["GEMINI_API_KEY"] = api_key
         env["GOOGLE_GEMINI_BASE_URL"] = base_url
         cmd = [bin_path, "--settings", '{"modelProvider":"gemini"}']
@@ -1573,7 +1584,7 @@ def build_launch_command_and_env(
     if target == "claude":
         bin_path = _resolve_real_binary("claude")
         if not bin_path:
-            raise FileNotFoundError("未在 PATH 中找到 `claude` (Claude Code CLI)。")
+            raise FileNotFoundError(i18n.tr("未在 PATH 中找到 `claude` (Claude Code CLI)。"))
         iso_dir = _prepare_isolated_claude_dir()
         primary_mdl = model_override or flagship_slug
         env["CLAUDE_CONFIG_DIR"] = str(iso_dir)
@@ -1594,7 +1605,7 @@ def build_launch_command_and_env(
     if target == "codex":
         bin_path = _resolve_real_binary("codex")
         if not bin_path:
-            raise FileNotFoundError("未在 PATH 中找到 `codex` (OpenAI Codex CLI)。")
+            raise FileNotFoundError(i18n.tr("未在 PATH 中找到 `codex` (OpenAI Codex CLI)。"))
         primary_mdl = model_override or flagship_slug
         env["AGX_API_KEY"] = api_key
         env["OPENAI_BASE_URL"] = v1_url
@@ -1613,7 +1624,7 @@ def build_launch_command_and_env(
     if target == "opencode":
         bin_path = _resolve_real_binary("opencode")
         if not bin_path:
-            raise FileNotFoundError("未在 PATH 中找到 `opencode`。")
+            raise FileNotFoundError(i18n.tr("未在 PATH 中找到 `opencode`。"))
         primary_mdl = model_override or f"agx/{flagship_slug}"
         if "/" not in primary_mdl:
             primary_mdl = f"agx/{primary_mdl}"
@@ -1623,7 +1634,7 @@ def build_launch_command_and_env(
         cmd.extend(extra_args)
         return cmd, env
 
-    raise ValueError(f"不支持的目标客户端 '{target}'，可选: {', '.join(LAUNCH_TARGETS)}")
+    raise ValueError(i18n.tr(f"不支持的目标客户端 '{target}'，可选: {', '.join(LAUNCH_TARGETS)}"))
 
 
 def _cmd_connect(args: argparse.Namespace) -> int:
@@ -1675,14 +1686,15 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                         path, bak, _ = apply_opencode_config(base_url, api_key, remove=False)
                     else:
                         path, bak, _ = apply_codex_config(base_url, remove=False)
-                    bak_note = f" (原文件已备份至 {bak})" if bak else ""
+                    bak_note = i18n.tr(f" (原文件已备份至 {bak})") if bak else ""
                     print(pal.ok(f"✓ 已将 agx 模型列表写入 {path}{bak_note}"))
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     print(pal.error(f"写入 {t_item} 配置失败: {exc}"), file=sys.stderr)
                     return 1
 
     alive = vg.probe_gateway_health(base_url) is not None
-    print(pal.header(f"agx 模型选择器网关接入指南 ({'运行中' if alive else '未启动'}: {base_url})"))
+    alive_lbl = i18n.tr("运行中") if alive else i18n.tr("未启动")
+    print(pal.header(f"agx 模型选择器网关接入指南 ({alive_lbl}: {base_url})"))
     print(
         render_connect_guide(
             target,

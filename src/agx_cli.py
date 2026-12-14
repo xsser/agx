@@ -10,7 +10,10 @@ import argparse
 import base64
 import codecs
 import concurrent.futures
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: POSIX-only module
+    import agx_fcntl_win as fcntl  # type: ignore[no-redef]
 import hashlib
 import ipaddress
 import json
@@ -55,6 +58,80 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if not _is_bundled_archive() and str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import i18n
+
+
+def _tighten_win32_user_acl(path: Path) -> None:
+    """仅在 Windows 下通过 icacls 收紧配置目录与密钥文件的 NTFS ACL 为当前用户独享访问。"""
+    if sys.platform != "win32":
+        return
+    user = os.environ.get("USERNAME", "").strip()
+    if not user:
+        return
+    try:
+        is_dir = path.is_dir()
+        grant_spec = f"{user}:(OI)(CI)F" if is_dir else f"{user}:F"
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", grant_spec],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class _Win32PipeSelector:
+    """Windows 命名/匿名管道非阻塞可读轮询器（64 位 HANDLE 安全，兼容 selectors.BaseSelector 接口）。"""
+
+    def __init__(self, fd: int) -> None:
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        self._handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        peek_fn = ctypes.windll.kernel32.PeekNamedPipe
+        peek_fn.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        peek_fn.restype = wintypes.BOOL
+        self._peek = peek_fn
+
+    def select(self, timeout: float | None = None) -> list[bool]:
+        wait_budget = 0.0 if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + wait_budget
+        avail = self._wintypes.DWORD(0)
+        while True:
+            ok = self._peek(self._handle, None, 0, None, self._ctypes.byref(avail), None)
+            if not ok or avail.value > 0:
+                return [True]
+            if timeout is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return []
+                time.sleep(min(0.015, rem))
+            else:
+                time.sleep(0.015)
+
+    def close(self) -> None:
+        return None
+
+
+def _pipe_selector(fd: int) -> Any:
+    """跨平台子进程管道可读选择器：POSIX 走 DefaultSelector，Windows 走 PeekNamedPipe 轮询。"""
+    if sys.platform != "win32":
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        return sel
+    return _Win32PipeSelector(fd)
+
 
 def _resolve_base_dir() -> Path:
     env_home = os.environ.get("AGX_HOME", "").strip()
@@ -69,8 +146,11 @@ def _resolve_base_dir() -> Path:
         cfg_root = Path(xdg_cfg).expanduser().resolve() if xdg_cfg else (Path.home() / ".config")
         d = cfg_root / "agx"
     try:
+        existed = d.exists()
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
+        if not existed:
+            _tighten_win32_user_acl(d)
     except OSError:
         pass
     return d
@@ -422,16 +502,19 @@ class AnsiPalette:
         return f"\033[{code}m{text}\033[0m"
 
     def header(self, text: str) -> str:
-        return self._wrap("1;36", text)
+        return self._wrap("1;36", i18n.tr(str(text)))
 
     def model(self, text: str) -> str:
         return self._wrap("1;96", text)
 
     def meta(self, text: str) -> str:
-        return self._wrap("2", text)
+        return self._wrap("2", i18n.tr(str(text)))
 
     def status(self, text: str) -> str:
-        return self._wrap("33", text)
+        return self._wrap("33", i18n.tr(str(text)))
+
+    def status_raw(self, text: str) -> str:
+        return self._wrap("33", str(text))
 
     def thought(self, text: str) -> str:
         return self._wrap("2;3;35", text)
@@ -440,7 +523,7 @@ class AnsiPalette:
         return self._wrap("1;34", text)
 
     def bold(self, text: str) -> str:
-        return self._wrap("1", text)
+        return self._wrap("1", i18n.tr(str(text)))
 
     def code(self, text: str) -> str:
         return self._wrap("36", text)
@@ -449,19 +532,19 @@ class AnsiPalette:
         return self._wrap("2;37", text)
 
     def ok(self, text: str) -> str:
-        return self._wrap("32", text)
+        return self._wrap("32", i18n.tr(str(text)))
 
     def warn(self, text: str) -> str:
-        return self._wrap("33", text)
+        return self._wrap("33", i18n.tr(str(text)))
 
     def error(self, text: str) -> str:
-        return self._wrap("1;31", text)
+        return self._wrap("1;31", i18n.tr(str(text)))
 
     def accent(self, text: str) -> str:
         return self._wrap("1;38;5;209", text)
 
     def thought_header(self, text: str) -> str:
-        return self._wrap("3;35", text)
+        return self._wrap("3;35", i18n.tr(str(text)))
 
     def rail(self, text: str) -> str:
         return self._wrap("2;35", text)
@@ -535,8 +618,8 @@ def should_preserve_markdown(markdown_mode: str, prompt: str, text: str) -> bool
 def _format_plain_segment(segment: str, palette: AnsiPalette) -> str:
     """清洗非代码行内文本的 Markdown 符号，并转为终端加粗与清晰链接。"""
     out = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", segment)
-    out = re.sub(r"\*\*([^*\n]+?)\*\*", lambda m: palette.bold(m.group(1)), out)
-    out = re.sub(r"__([^_\n]+?)__", lambda m: palette.bold(m.group(1)), out)
+    out = re.sub(r"\*\*([^*\n]+?)\*\*", lambda m: palette._wrap("1", m.group(1)), out)
+    out = re.sub(r"__([^_\n]+?)__", lambda m: palette._wrap("1", m.group(1)), out)
     out = re.sub(
         r"(?<![A-Za-z0-9\\*])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?![A-Za-z0-9*])",
         r"\1",
@@ -572,7 +655,7 @@ def render_clean_line(
     if fence:
         if not in_code_block:
             lang = fence.group(1).strip()
-            return (palette.meta(f"  [{lang}]") if lang else None), True
+            return (palette._wrap("2", f"  [{lang}]") if lang else None), True
         return None, False
 
     if in_code_block:
@@ -584,7 +667,7 @@ def render_clean_line(
         return palette.heading(clean_title), False
 
     if re.match(r"^\s*(?:[-*_]\s*){3,}$", line):
-        return palette.meta("────────"), False
+        return palette._wrap("2", "────────"), False
 
     quote = re.match(r"^\s*>\s?(.*)$", line)
     if quote:
@@ -635,7 +718,7 @@ def _highlight_code_block_ansi(
     idx_tag = f"#{block_index} " if block_index is not None else ""
     bar_w = 56
     head_dashes = max(4, bar_w - len(idx_tag) - len(label) - 5)
-    out: list[str] = [palette.meta(f"  ─── {idx_tag}{label} " + "─" * head_dashes)]
+    out: list[str] = [palette._wrap("2", f"  ─── {idx_tag}{label} " + "─" * head_dashes)]
 
     colored_lines = list(code_lines)
     if palette.enabled and code_lines:
@@ -656,16 +739,62 @@ def _highlight_code_block_ansi(
 
     for ln in colored_lines:
         out.append("  " + ln)
-    out.append(palette.meta("  " + "─" * bar_w))
+    out.append(palette._wrap("2", "  " + "─" * bar_w))
     return out
 
 
+def _normalize_unfenced_svgs_for_render(text: str) -> str:
+    """将正文中未包裹 ``` 代码围栏的内联 `<svg>...</svg>` 或 `data:image/svg+xml` 规范化为 ```svg 围栏块，便于统一渲染。"""
+    if not text or ("<svg" not in text.lower() and "image/svg+xml" not in text.lower()):
+        return text
+    try:
+        import svg_render as _sr
+
+        if _sr.get_svg_render_mode() == "off":
+            return text
+        blks = _sr.extract_svg_blocks(text)
+        unfenced = [b for b in blks if not b.is_fenced or text[b.start : b.start + 2] == "!["]
+        if not unfenced:
+            return text
+        parts: list[str] = []
+        cur = 0
+        for b in unfenced:
+            parts.append(text[cur : b.start])
+            parts.append(f"\n```svg\n{b.raw_svg.strip()}\n```\n")
+            cur = b.end
+        parts.append(text[cur:])
+        return "".join(parts)
+    except Exception:  # noqa: BLE001
+        return text
+
+
+def _emit_streamed_svg_cards(text: str, palette: AnsiPalette) -> None:
+    """当实时流式输出已将原始 SVG 源码逐行打印后，在回合收尾自动补绘终端可视化矢量图画布。"""
+    if not text or ("<svg" not in text.lower() and "image/svg+xml" not in text.lower()):
+        return
+    try:
+        import svg_render as _sr
+
+        mode = _sr.get_svg_render_mode()
+        if mode == "off":
+            return
+        blks = _sr.extract_svg_blocks(text)
+        if not blks:
+            return
+        max_c = max(32, min(shutil.get_terminal_size((88, 24)).columns - 6, 76))
+        for blk in blks:
+            print(_sr.render_svg_block_ansi(blk, max_cols=max_c, color_enabled=palette.enabled, mode=mode))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def render_clean_text(text: str, palette: AnsiPalette) -> str:
-    """将完整多行回复渲染为带代码块语法高亮的干净终端排版文本。"""
+    """将完整多行回复渲染为带代码块语法高亮与内联 SVG 矢量画布的干净终端排版文本。"""
     if not text:
         return ""
+    norm_text = _normalize_unfenced_svgs_for_render(text)
     lines_out: list[str] = []
-    raw_lines = text.splitlines()
+    raw_lines = norm_text.splitlines()
     i = 0
     n = len(raw_lines)
     block_seq = 0
@@ -683,7 +812,22 @@ def render_clean_text(text: str, palette: AnsiPalette) -> str:
                     break
                 code_buf.append(raw_lines[i])
                 i += 1
-            lines_out.extend(_highlight_code_block_ansi(code_buf, lang, palette, block_index=block_seq))
+            rendered_svg = False
+            if lang.lower() in ("svg", "xml", "html", ""):
+                try:
+                    import svg_render as _sr
+
+                    svg_mode = _sr.get_svg_render_mode()
+                    if svg_mode != "off":
+                        blks = _sr.extract_svg_blocks(f"```{lang}\n" + "\n".join(code_buf) + "\n```")
+                        if blks:
+                            max_c = max(32, min(shutil.get_terminal_size((88, 24)).columns - 6, 76))
+                            lines_out.append(_sr.render_svg_block_ansi(blks[0], max_cols=max_c, color_enabled=palette.enabled, mode=svg_mode))
+                            rendered_svg = True
+                except Exception:  # noqa: BLE001
+                    rendered_svg = False
+            if not rendered_svg:
+                lines_out.extend(_highlight_code_block_ansi(code_buf, lang, palette, block_index=block_seq))
             continue
         rendered, _ = render_clean_line(raw_line, palette, False)
         if rendered is not None:
@@ -747,6 +891,7 @@ def write_secret_file(path: Path, content: str) -> None:
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, path)
             os.chmod(path, 0o600)
+            _tighten_win32_user_acl(path)
         finally:
             if tmp_path.exists():
                 try:
@@ -758,7 +903,7 @@ def write_secret_file(path: Path, content: str) -> None:
 def mask_secret(value: str, show_secrets: bool = False) -> str:
     """默认对凭证和账号标识脱敏，避免终端直接泄露。"""
     if not value:
-        return "(空)"
+        return i18n.tr("(空)")
     if show_secrets:
         return value
     if len(value) <= 10:
@@ -1506,7 +1651,7 @@ def run_curl_request(
         )
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
-            raise RuntimeError(f"curl 执行失败: {err}")
+            raise RuntimeError(i18n.tr(f"curl 执行失败: {err}"))
         out = proc.stdout.decode("utf-8", errors="replace")
 
     if not with_meta:
@@ -1940,7 +2085,7 @@ def run_curl(args: list[str], timeout: int = 30) -> str:
     )
     if proc.returncode != 0:
         err = proc.stderr.strip() or f"exit code {proc.returncode}"
-        raise RuntimeError(f"curl 执行失败: {err}")
+        raise RuntimeError(i18n.tr(f"curl 执行失败: {err}"))
     return proc.stdout
 
 
@@ -1958,7 +2103,7 @@ def load_cookie(cookie_file: Path | None = None) -> str:
     """按优先级加载 Cookie：显式文件 > 环境变量 GEMINI_COOKIE > 默认 cookie.txt。"""
     if cookie_file is not None:
         if not cookie_file.exists():
-            raise FileNotFoundError(f"未找到指定的 Cookie 文件: {cookie_file}")
+            raise FileNotFoundError(i18n.tr(f"未找到指定的 Cookie 文件: {cookie_file}"))
         return parse_cookie_input(cookie_file.read_text(encoding="utf-8"))
 
     env_cookie = os.environ.get("GEMINI_COOKIE", "").strip()
@@ -2111,11 +2256,11 @@ def parse_wiz_global_data(html: str) -> dict[str, Any]:
     """从 /agent 页面 HTML 使用 JSONDecoder.raw_decode 稳健提取 window.WIZ_global_data。"""
     match = re.search(r"window\.WIZ_global_data\s*=\s*", html)
     if not match:
-        raise ValueError("未能从 /agent 页面提取 window.WIZ_global_data（可能被重定向到了登录页或风控页）")
+        raise ValueError(i18n.tr("未能从 /agent 页面提取 window.WIZ_global_data（可能被重定向到了登录页或风控页）"))
     decoder = json.JSONDecoder()
     obj, _ = decoder.raw_decode(html, match.end())
     if not isinstance(obj, dict):
-        raise ValueError("window.WIZ_global_data 不是合法的 JSON 对象")
+        raise ValueError(i18n.tr("window.WIZ_global_data 不是合法的 JSON 对象"))
     return obj
 
 
@@ -2372,7 +2517,7 @@ def format_model_display(
             return name
     if mode_cat_enum and mode_cat_enum != "MODE_CATEGORY_UNSPECIFIED":
         return f"{mode_cat_enum} ({short_cat})" if short_cat else mode_cat_enum
-    return mode_id or "(自动)"
+    return mode_id or i18n.tr("(自动)")
 
 
 def resolve_model_spec(
@@ -2534,11 +2679,13 @@ def resolve_model_spec(
         for m in avail
         if isinstance(m, dict) and model_display_name_from_record(m)
     ]
-    hint_suffix = f"；当前账号实时模型: {', '.join(avail_hints)}" if avail_hints else ""
+    hint_suffix = i18n.tr(f"；当前账号实时模型: {', '.join(avail_hints)}") if avail_hints else ""
     supported = ", ".join(MODE_CATEGORY_SPECS.keys())
     raise ValueError(
-        f"未知的模型标识 '{raw}'。支持类别别名: {supported}{hint_suffix}"
-        "；或传入 16 位十六进制 modeId（可用 `agx models` 查看详情）。"
+        i18n.tr(
+            f"未知的模型标识 '{raw}'。支持类别别名: {supported}{hint_suffix}"
+            "；或传入 16 位十六进制 modeId（可用 `agx models` 查看详情）。"
+        )
     )
 
 
@@ -2557,8 +2704,10 @@ def resolve_effort_spec(effort_input: str) -> tuple[str, int]:
         return upper_key, EFFORT_ENUM_TO_INT[upper_key]
 
     raise ValueError(
-        f"未知的 effort 档位 '{raw}'。支持: auto / low(standard) / medium / "
-        "high(extended) / max(xhigh, deep-think) 或 THINKING_LEVEL_*。"
+        i18n.tr(
+            f"未知的 effort 档位 '{raw}'。支持: auto / low(standard) / medium / "
+            "high(extended) / max(xhigh, deep-think) 或 THINKING_LEVEL_*。"
+        )
     )
 
 
@@ -2578,8 +2727,10 @@ def perform_sync(
     cookie_str = load_cookie(cookie_file)
     if not cookie_str and not allow_unauth:
         raise RuntimeError(
-            "未检测到 Cookie。请运行 `agx login` 按提示复制浏览器请求，"
-            "或添加 --allow-unauth 进行无登录态探活。"
+            i18n.tr(
+                "未检测到 Cookie。请运行 `agx login` 按提示复制浏览器请求，"
+                "或添加 --allow-unauth 进行无登录态探活。"
+            )
         )
 
     cookies = cookie_to_dict(cookie_str)
@@ -2631,13 +2782,15 @@ def perform_sync(
             expected_host = urllib.parse.urlparse(_get_origin()).netloc.lower()
             if eff_host and eff_host not in (expected_host, "gemini.google.com"):
                 raise RuntimeError(
-                    f"请求 {page_url} 被重定向至 {eff_host}（通常是 Cookie 已失效、需要重新登录或触发 Google 校验页），"
-                    "请在浏览器重新确认已登录 https://gemini.google.com 后再运行 `agx login`。"
+                    i18n.tr(
+                        f"请求 {page_url} 被重定向至 {eff_host}（通常是 Cookie 已失效、需要重新登录或触发 Google 校验页），"
+                        "请在浏览器重新确认已登录 https://gemini.google.com 后再运行 `agx login`。"
+                    )
                 )
         if page_status and page_status not in ("200", "302"):
             if idx_p + 1 < len(candidate_paths) and page_status in ("403", "404"):
                 continue
-            raise RuntimeError(f"请求 {page_url} 返回异常 HTTP {page_status}")
+            raise RuntimeError(i18n.tr(f"请求 {page_url} 返回异常 HTTP {page_status}"))
         try:
             wiz = parse_wiz_global_data(raw_html)
             html = raw_html
@@ -2757,33 +2910,42 @@ def print_sync_report(
         default_model_label = defaults["model"]
 
     print(pal.header("agx 登录配置同步报告"))
-    print(f"同步时间: {pal.meta(str(state.get('synced_at', '')))}")
+    print(i18n.tr(f"同步时间: {pal.meta(str(state.get('synced_at', '')))}"))
     status_badge = pal.ok("已登录") if logged_in else pal.warn("未登录 (仅探活模式)")
-    print(f"登录状态: {status_badge}")
+    print(i18n.tr(f"登录状态: {status_badge}"))
     if state.get("email") or state.get("gaia_id"):
         print(
-            f"账号标识: email={mask_secret(state.get('email', ''), show_secrets)} | "
-            f"gaia_id={mask_secret(state.get('gaia_id', ''), show_secrets)} | "
-            f"authuser={state.get('authuser', '0')}"
+            i18n.tr(
+                f"账号标识: email={mask_secret(state.get('email', ''), show_secrets)} | "
+                f"gaia_id={mask_secret(state.get('gaia_id', ''), show_secrets)} | "
+                f"authuser={state.get('authuser', '0')}"
+            )
         )
 
     print("")
     print(pal.header("Cookie 检查"))
-    print(f"已解析键值数量: {health.get('total_keys', 0)}")
+    print(i18n.tr(f"已解析键值数量: {health.get('total_keys', 0)}"))
     print(
-        f"核心会话 Cookie: {pal.ok('完整') if health.get('core_ok') else pal.warn('缺失: ' + ', '.join(health.get('missing_core', [])))}"
+        i18n.tr(
+            f"核心会话 Cookie: {pal.ok('完整') if health.get('core_ok') else pal.warn('缺失: ' + ', '.join(health.get('missing_core', [])))}"
+        )
     )
     print(
-        f"WebChannel 签名 Cookie: "
-        f"{pal.ok('可用 (SAPISIDHASH 来源: ' + health.get('sapisidhash_source', '') + ')') if health.get('signing_ok') else pal.warn('缺失: ' + ', '.join(health.get('missing_signing', [])))}"
+        i18n.tr(
+            f"WebChannel 签名 Cookie: "
+            f"{pal.ok('可用 (SAPISIDHASH 来源: ' + health.get('sapisidhash_source', '') + ')') if health.get('signing_ok') else pal.warn('缺失: ' + ', '.join(health.get('missing_signing', [])))}"
+        )
     )
 
     print("")
     print(pal.header("当前默认对话配置 (可用 `agx use` 修改)"))
+    mode_id_disp = defaults["mode_id"] or i18n.tr("(自动)")
     print(
-        f"模型={pal.model(default_model_label)} | input={defaults['model']} | "
-        f"mode_id={defaults['mode_id'] or '(自动)'} | "
-        f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+        i18n.tr(
+            f"模型={pal.model(default_model_label)} | input={defaults['model']} | "
+            f"mode_id={mode_id_disp} | "
+            f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+        )
     )
 
     print("")
@@ -2802,9 +2964,9 @@ def print_sync_report(
     ctrl_ready = bool(state.get("snlm0e")) and bool(state.get("f_sid"))
     print("")
     print(pal.header("通道就绪状态"))
-    print(f"方案 A (BG3 HTTP executeSubscription): {pal.ok('就绪') if plan_a_ready else pal.warn('需有效登录 Cookie 与 XSRF')}")
-    print(f"方案 B (BG3 WebChannel /v1/executeGraphqlStream): {pal.ok('就绪') if plan_b_ready else pal.warn('需有效登录 Cookie 与 SAPISIDHASH')}")
-    print(f"控制面 (batchexecute MaZiqc): {pal.ok('就绪') if ctrl_ready else pal.warn('需有效登录 Cookie 与 SNlM0e')}")
+    print(i18n.tr(f"方案 A (BG3 HTTP executeSubscription): {pal.ok('就绪') if plan_a_ready else pal.warn('需有效登录 Cookie 与 XSRF')}"))
+    print(i18n.tr(f"方案 B (BG3 WebChannel /v1/executeGraphqlStream): {pal.ok('就绪') if plan_b_ready else pal.warn('需有效登录 Cookie 与 SAPISIDHASH')}"))
+    print(i18n.tr(f"控制面 (batchexecute MaZiqc): {pal.ok('就绪') if ctrl_ready else pal.warn('需有效登录 Cookie 与 SNlM0e')}"))
 
     if isinstance(models, list) and models:
         print("")
@@ -2819,7 +2981,9 @@ def print_sync_report(
     print("")
     print(pal.header("当前账号实时灰度位 (TSDtV.flags)"))
     for fid, label in FLAG_LABELS.items():
-        print(f"  {fid} ({label}): {flags.get(fid, '(未下发)')}")
+        flag_val = flags.get(fid, "(未下发)")
+        val_disp = i18n.tr(flag_val) if isinstance(flag_val, str) else flag_val
+        print(f"  {fid} ({i18n.tr(label)}): {val_disp}")
 
     print("")
     print(pal.meta(f"已写入缓存: {STATE_FILE} (0600)"))
@@ -2837,7 +3001,7 @@ def build_identifiers(args: argparse.Namespace, state: dict[str, Any]) -> dict[s
 
     if not conv_id:
         if args.cont:
-            print("[提示] 本地尚无上次会话记录，本次将开启新会话。", flush=True)
+            print(i18n.tr("[提示] 本地尚无上次会话记录，本次将开启新会话。"), flush=True)
         return {}
     if req_id and resp_id:
         return {
@@ -2936,16 +3100,18 @@ def print_effective_chat_meta(
 ) -> None:
     """输出当前请求实际注入的真实模型名称、思考强度与通道参数。"""
     pal = palette or AnsiPalette("auto")
-    model_name = str(meta.get("model_display") or meta.get("mode_cat_enum") or "(未指定)")
+    model_name = str(meta.get("model_display") or meta.get("mode_cat_enum") or i18n.tr("(未指定)"))
     id_part = f" [{meta['mode_id']}]" if meta.get("mode_id") else ""
     effort_short = str(meta.get("effort_input") or "auto")
     effort_enum = str(meta.get("thinking_enum") or "THINKING_LEVEL_UNSPECIFIED")
     effort_desc = f"{effort_short} ({effort_enum.removeprefix('THINKING_LEVEL_')})"
     print(
-        f"{pal.meta('生效配置:')} 模型={pal.model(model_name)}{pal.meta(id_part)} "
-        f"{pal.meta('|')} effort={effort_desc} "
-        f"{pal.meta('|')} 通道={transport_mode} "
-        f"{pal.meta('|')} Agent={meta['feature_enum']}",
+        i18n.tr(
+            f"{pal.meta('生效配置:')} 模型={pal.model(model_name)}{pal.meta(id_part)} "
+            f"{pal.meta('|')} effort={effort_desc} "
+            f"{pal.meta('|')} 通道={transport_mode} "
+            f"{pal.meta('|')} Agent={meta['feature_enum']}"
+        ),
         flush=True,
     )
 
@@ -3524,20 +3690,20 @@ def format_telemetry_badges(tel: dict[str, Any] | None) -> list[str]:
     out_tok = int(tel.get("output_tokens_est") or 0)
     if out_tok <= 0:
         return []
-    badges: list[str] = [f"出 {format_token_count_short(out_tok)} tok"]
+    badges: list[str] = [i18n.tr(f"出 {format_token_count_short(out_tok)} tok")]
     dec_tps = float(tel.get("decode_tokens_per_sec") or 0.0)
     peak_tps = float(tel.get("peak_tokens_per_sec") or 0.0)
     e2e_tps = float(tel.get("e2e_tokens_per_sec") or 0.0)
     ttft_s = tel.get("ttft_seconds")
     if dec_tps > 0:
         if peak_tps > dec_tps * 1.08:
-            badges.append(f"解码 {dec_tps:.1f} t/s (峰值 {peak_tps:.0f})")
+            badges.append(i18n.tr(f"解码 {dec_tps:.1f} t/s (峰值 {peak_tps:.0f})"))
         else:
-            badges.append(f"解码 {dec_tps:.1f} t/s")
+            badges.append(i18n.tr(f"解码 {dec_tps:.1f} t/s"))
     if e2e_tps > 0:
-        badges.append(f"端到端 {e2e_tps:.1f} t/s")
+        badges.append(i18n.tr(f"端到端 {e2e_tps:.1f} t/s"))
     if isinstance(ttft_s, (int, float)) and float(ttft_s) >= 1.0:
-        badges.append(f"首字 {float(ttft_s):.1f}s")
+        badges.append(i18n.tr(f"首字 {float(ttft_s):.1f}s"))
     return badges
 
 
@@ -3586,11 +3752,11 @@ def format_error_code(err: dict[str, Any]) -> str:
 
 
 def error_hint_for_code(code_str: str) -> str:
-    """针对常见服务端错误码给出中文排障建议。"""
+    """针对常见服务端错误码给出排障建议。"""
     if code_str in ("1061", "7", "16", "401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"):
-        return "（提示：当前未登录、Cookie 已失效或该账号无权限，请重新运行 `agx login`）"
+        return i18n.tr("（提示：当前未登录、Cookie 已失效或该账号无权限，请重新运行 `agx login`）")
     if code_str in ("429", "8", "1030", "1037", "1087", "RESOURCE_EXHAUSTED"):
-        return "（提示：触发额度/频控限制，可稍后重试或切换 `-m fast`）"
+        return i18n.tr("（提示：触发额度/频控限制，可稍后重试或切换 `-m fast`）")
     return ""
 
 
@@ -3797,13 +3963,14 @@ class LiveStreamPrinter:
         elapsed = max(0.0, now - (self.thought_start_ts or self.start_ts))
         glyph = self.SPINNER_FRAMES[self._spinner_idx % len(self.SPINNER_FRAMES)]
         self._spinner_idx += 1
+        ctrl_c_lbl = i18n.tr("Ctrl+C 中断")
         if self.ui_style == "interactive" and self.thinking_mode == "off":
-            tail = f" Working… ({elapsed:.1f}s · Ctrl+C 中断)"
+            tail = f" Working… ({elapsed:.1f}s · {ctrl_c_lbl})"
         elif self._latest_thought_header:
             hdr = self._latest_thought_header[:42] + ("..." if len(self._latest_thought_header) > 42 else "")
-            tail = f" Thinking: {hdr}… ({elapsed:.1f}s · Ctrl+C 中断)"
+            tail = f" Thinking: {hdr}… ({elapsed:.1f}s · {ctrl_c_lbl})"
         else:
-            tail = f" Thinking… ({elapsed:.1f}s · Ctrl+C 中断)"
+            tail = f" Thinking… ({elapsed:.1f}s · {ctrl_c_lbl})"
         rendered = (self.palette.accent(glyph) + self.palette.thought(tail)) if self.palette.enabled else f"{glyph}{tail}"
         sys.stdout.write("\r\033[2K" + rendered)
         sys.stdout.flush()
@@ -3824,7 +3991,7 @@ class LiveStreamPrinter:
                 flush=True,
             )
         else:
-            print(self.palette.thought("思考过程:"), flush=True)
+            print(self.palette.thought(i18n.tr("思考过程:")), flush=True)
 
     def _close_thought_block(self) -> None:
         self._clear_spinner()
@@ -3839,10 +4006,11 @@ class LiveStreamPrinter:
             print(self.palette.rail(f"  └─ Thought for {elapsed:.1f}s"), flush=True)
         elif self.thinking_mode == "compact":
             steps_tail = " → ".join(self._compact_thought_steps[-3:])
+            expand_tip = i18n.tr("Ctrl+O 展开思考")
             if steps_tail:
-                info = f"Thought for {elapsed:.1f}s ({steps_tail} · Ctrl+O 展开思考)"
+                info = f"Thought for {elapsed:.1f}s ({steps_tail} · {expand_tip})"
             else:
-                info = f"Thought for {elapsed:.1f}s (Ctrl+O 展开思考)"
+                info = f"Thought for {elapsed:.1f}s ({expand_tip})"
             print(f"{self.palette.accent('  ∴')} {self.palette.thought(info)}", flush=True)
 
     def _write_thought_fragment(self, text: str) -> None:
@@ -3948,10 +4116,11 @@ class LiveStreamPrinter:
             return
 
         # 经典模式未指定 --show-thoughts 时也实时输出精简思考标题，消除深度思考期间的黑屏干等
+        thought_badge = i18n.tr("[思考]")
         for hdr in headers:
             if hdr not in self.seen_thought_headers:
                 self.seen_thought_headers.add(hdr)
-                print(self.palette.thought(f"[思考] {hdr}"), flush=True)
+                print(self.palette.thought(f"{thought_badge} {hdr}"), flush=True)
 
     def _flush_deferred_as_clean(self) -> None:
         while self.deferred_lines:
@@ -4064,9 +4233,10 @@ class LiveStreamPrinter:
                     self.seen_statuses.add(st)
                     self._clear_spinner()
                     if self.ui_style == "interactive":
-                        print(self.palette.status(f"  ⚙ {st}"), flush=True)
+                        print(self.palette.status_raw(f"  ⚙ {st}"), flush=True)
                     else:
-                        print(self.palette.status(f"[Agent 状态] {st}"), flush=True)
+                        ag_st_lbl = i18n.tr("[Agent 状态]")
+                        print(self.palette.status_raw(f"{ag_st_lbl} {st}"), flush=True)
             self._emit_thoughts_for_frame(snap)
 
         text = snap["text"]
@@ -4163,7 +4333,7 @@ def print_summary(
         print(f"{pal.meta('会话坐标:')} {pal.meta(coord)}")
 
     if show_thoughts and summary.get("thoughts") and not already_streamed_thoughts:
-        print(pal.thought("思考摘要:"))
+        print(pal.thought(i18n.tr("思考摘要:")))
         for line in summary["thoughts"]:
             print(pal.thought(f"  - {line}"))
 
@@ -4172,7 +4342,7 @@ def print_summary(
     if not already_streamed_text and unseen_statuses:
         print(pal.status("Agent 状态更新:"))
         for line in unseen_statuses:
-            print(pal.status(f"  - {line}"))
+            print(pal.status_raw(f"  - {line}"))
 
     final_text = summary.get("text", "")
     display_text = str(summary.get("display_text") if summary.get("display_text") is not None else final_text)
@@ -4184,6 +4354,8 @@ def print_summary(
             print(render_source)
         else:
             print(render_clean_text(render_source, pal))
+    elif render_source and markdown_mode != "raw":
+        _emit_streamed_svg_cards(render_source, pal)
 
     prompts = summary.get("interactive_prompts") or []
     if prompts:
@@ -4282,15 +4454,15 @@ def _finalize_chat_turn(
             if channel_label == "http":
                 print(f"{pal.meta('HTTP 状态:')} {pal.error(http_status or '(无)')}")
                 if timed_out:
-                    print(f"请求超过 {eff_to}s 超时且未收到有效 JSON 帧。", file=sys.stderr)
+                    print(i18n.tr(f"请求超过 {eff_to}s 超时且未收到有效 JSON 帧。"), file=sys.stderr)
                 if stderr_text:
-                    print(f"curl 诊断: {stderr_text}", file=sys.stderr)
+                    print(i18n.tr(f"curl 诊断: {stderr_text}"), file=sys.stderr)
                 if raw_preview.strip():
-                    print(f"未解析到有效 JSON 帧，原始响应片段: {raw_preview[:400]}")
+                    print(i18n.tr(f"未解析到有效 JSON 帧，原始响应片段: {raw_preview[:400]}"))
             else:
                 if timed_out:
-                    print(f"WebChannel 请求超过 {eff_to}s 超时且未收到事件载荷。", file=sys.stderr)
-                print(f"未捕获到事件载荷，原始下行片段: {raw_preview[:400]}")
+                    print(i18n.tr(f"WebChannel 请求超过 {eff_to}s 超时且未收到事件载荷。"), file=sys.stderr)
+                print(i18n.tr(f"未捕获到事件载荷，原始下行片段: {raw_preview[:400]}"))
             if result_out is not None:
                 result_out.update({"summary": {}, "meta": meta, "elapsed": elapsed, "failed": True})
             return 1
@@ -4318,14 +4490,15 @@ def _finalize_chat_turn(
         if result_out is not None:
             result_out.update({"summary": summary, "meta": meta, "elapsed": elapsed, "failed": failed, "telemetry": tel})
         if timed_out:
-            label = "流式连接" if channel_label == "http" else "WebChannel 流式连接"
-            print(f"警告: {label}达到 {eff_to}s 超时限制，上方为已捕获的部分结果。", file=sys.stderr)
+            label = i18n.tr("流式连接") if channel_label == "http" else i18n.tr("WebChannel 流式连接")
+            print(i18n.tr(f"警告: {label}达到 {eff_to}s 超时限制，上方为已捕获的部分结果。"), file=sys.stderr)
             return 1
         return 1 if failed else 0
 
     if not collected_items:
         if channel_label == "http":
-            print(f"{pal.error('请求未返回有效 JSON 帧')} (HTTP {http_status or '无'})")
+            none_lbl = http_status or i18n.tr("无")
+            print(f"{pal.error('请求未返回有效 JSON 帧')} (HTTP {none_lbl})")
             if stderr_text:
                 print(pal.warn(f"  curl 诊断: {stderr_text}"))
             if raw_preview.strip():
@@ -4364,27 +4537,32 @@ def _finalize_chat_turn(
             print(pal.rail(f"  └─ Thought for {elapsed:.1f}s"))
             print("")
         elif thinking_mode == "compact":
-            print(f"{pal.accent('  ∴')} {pal.thought(f'Thought for {elapsed:.1f}s (Ctrl+O 展开思考)')}")
+            expand_tip = i18n.tr("Ctrl+O 展开思考")
+            print(f"{pal.accent('  ∴')} {pal.thought(f'Thought for {elapsed:.1f}s ({expand_tip})')}")
             print("")
 
     seen_st = live_printer.seen_statuses
     unseen_statuses = [s for s in summary.get("status_updates", []) if s not in seen_st]
     if not live_printer.emitted_text and unseen_statuses:
         for line in unseen_statuses:
-            print(pal.status(f"  ⚙ {line}"))
+            print(pal.status_raw(f"  ⚙ {line}"))
 
     final_text = summary.get("text", "")
     display_text = str(summary.get("display_text") if summary.get("display_text") is not None else final_text)
     render_source = final_text if markdown_mode == "raw" else display_text
     if render_source and render_source != live_printer.emitted_text:
         if live_printer.emitted_text:
-            print(f"{pal.accent('✦')} {pal.model(meta['model_display'] + ' (最终修订)')}")
+            rev_lbl = i18n.tr("(最终修订)")
+            mdl_disp = meta["model_display"]
+            print(f"{pal.accent('✦')} {pal.model(f'{mdl_disp} {rev_lbl}')}")
         else:
             print(f"{pal.accent('✦')} {pal.model(meta['model_display'])}")
         if markdown_mode == "raw":
             print(render_source)
         else:
             print(render_clean_text(render_source, pal))
+    elif render_source and markdown_mode != "raw":
+        _emit_streamed_svg_cards(render_source, pal)
 
     prompts = summary.get("interactive_prompts") or []
     if prompts:
@@ -4517,8 +4695,7 @@ def _stream_http_subscription(
         )
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
-        sel = selectors.DefaultSelector()
-        sel.register(fd, selectors.EVENT_READ)
+        sel = _pipe_selector(fd)
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         parser = GraphQLArrayStreamParser()
         raw_chunks: list[str] = []
@@ -4714,7 +4891,7 @@ def chat_http_mode(
     live_printer.finish()
 
     if args.raw:
-        print(f"HTTP 状态: {http_status}")
+        print(i18n.tr(f"HTTP 状态: {http_status}"))
         print(body_text)
         return 0 if http_status == "200" and not timed_out else 1
 
@@ -4883,7 +5060,7 @@ def chat_webchannel_mode(
     )
 
     if args.print_curl:
-        print("方案 B 握手 URL 模板（含 $httpHeaders，已含签名与 4 个 -bin 头）:")
+        print(i18n.tr("方案 B 握手 URL 模板（含 $httpHeaders，已含签名与 4 个 -bin 头）:"))
         print(
             f'curl -sS -i -X POST "{endpoint}?VER=8&RID={base_rid}&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=..." '
             '--data "count=0"'
@@ -4976,7 +5153,7 @@ def chat_webchannel_mode(
         sid_match = re.search(r'"c","([^"]+)"', handshake)
         if not gsid_match or not sid_match:
             live_printer.finish()
-            print(f"WebChannel 握手失败，响应摘要:\n{handshake[:500]}", file=sys.stderr)
+            print(i18n.tr(f"WebChannel 握手失败，响应摘要:\n{handshake[:500]}"), file=sys.stderr)
             if result_out is not None:
                 result_out["failed"] = True
             return 1
@@ -5008,7 +5185,7 @@ def chat_webchannel_mode(
                 stderr=subprocess.PIPE,
                 bufsize=0,
             )
-            selector: selectors.BaseSelector | None = None
+            selector: Any = None
             try:
                 if interactive:
                     live_printer.on_tick()
@@ -5036,7 +5213,7 @@ def chat_webchannel_mode(
                 if fwd_status and fwd_status != "200":
                     live_printer.finish()
                     print(
-                        f"WebChannel 上行消息发送失败 (HTTP {fwd_status}): {fwd_body[:300]}",
+                        i18n.tr(f"WebChannel 上行消息发送失败 (HTTP {fwd_status}): {fwd_body[:300]}"),
                         file=sys.stderr,
                     )
                     if result_out is not None:
@@ -5045,8 +5222,7 @@ def chat_webchannel_mode(
 
                 assert proc.stdout is not None
                 fd = proc.stdout.fileno()
-                selector = selectors.DefaultSelector()
-                selector.register(fd, selectors.EVENT_READ)
+                selector = _pipe_selector(fd)
                 deadline = time.monotonic() + wc_idle_to
 
                 while True:
@@ -5227,8 +5403,7 @@ def _stream_http_raw_callback(
         )
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
-        sel = selectors.DefaultSelector()
-        sel.register(fd, selectors.EVENT_READ)
+        sel = _pipe_selector(fd)
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         parser = GraphQLArrayStreamParser()
         raw_chunks: list[str] = []
@@ -5701,7 +5876,7 @@ def stream_gemini_turn(
             "elapsed": max(0.0, time.monotonic() - turn_t0),
             "timed_out": False,
             "cancelled": False,
-            "stderr_text": f"WebChannel 握手网络异常: {exc}",
+            "stderr_text": i18n.tr(f"WebChannel 握手网络异常: {exc}"),
             "raw_preview": str(exc)[:600],
             "channel": "webchannel",
         }
@@ -5720,7 +5895,7 @@ def stream_gemini_turn(
             "elapsed": max(0.0, time.monotonic() - turn_t0),
             "timed_out": False,
             "cancelled": False,
-            "stderr_text": f"WebChannel 握手失败: {handshake[:300]}",
+            "stderr_text": i18n.tr(f"WebChannel 握手失败: {handshake[:300]}"),
             "raw_preview": handshake[:600],
             "channel": "webchannel",
         }
@@ -5751,7 +5926,7 @@ def stream_gemini_turn(
             stderr=subprocess.PIPE,
             bufsize=0,
         )
-        selector: selectors.BaseSelector | None = None
+        selector: Any = None
         try:
             if cancel_event is not None:
                 cancel_event.wait(0.15)
@@ -5787,7 +5962,7 @@ def stream_gemini_turn(
                         "elapsed": max(0.0, time.monotonic() - turn_t0),
                         "timed_out": False,
                         "cancelled": False,
-                        "stderr_text": f"WebChannel 上行发送异常: {exc}",
+                        "stderr_text": i18n.tr(f"WebChannel 上行发送异常: {exc}"),
                         "raw_preview": str(exc)[:600],
                         "channel": "webchannel",
                     }
@@ -5800,15 +5975,14 @@ def stream_gemini_turn(
                         "elapsed": max(0.0, time.monotonic() - turn_t0),
                         "timed_out": False,
                         "cancelled": False,
-                        "stderr_text": f"WebChannel 上行发送失败 (HTTP {fwd_status}): {fwd_body[:300]}",
+                        "stderr_text": i18n.tr(f"WebChannel 上行发送失败 (HTTP {fwd_status}): {fwd_body[:300]}"),
                         "raw_preview": fwd_body[:600],
                         "channel": "webchannel",
                     }
 
                 assert proc.stdout is not None
                 fd = proc.stdout.fileno()
-                selector = selectors.DefaultSelector()
-                selector.register(fd, selectors.EVENT_READ)
+                selector = _pipe_selector(fd)
                 deadline = time.monotonic() + wc_idle_to
 
                 while True:
@@ -6078,68 +6252,168 @@ def _load_initial_auth_with_pool() -> tuple[str, dict[str, Any]]:
     return cookie_str, state
 
 
+def _has_system_clipboard() -> bool:
+    """检测当前平台是否具备可用的系统剪贴板读取工具（macOS / Windows / Linux）。"""
+    if sys.platform == "darwin":
+        return shutil.which("pbpaste") is not None
+    if sys.platform == "win32":
+        return shutil.which("powershell") is not None or shutil.which("pwsh") is not None
+    return shutil.which("wl-paste") is not None or shutil.which("xclip") is not None
+
+
 def read_macos_clipboard() -> str:
-    """读取 macOS 系统剪贴板内容（强制 UTF-8 容错解码，避免非文本剪贴板触发 UnicodeDecodeError）。"""
-    env = dict(os.environ)
-    env.setdefault("LANG", "en_US.UTF-8")
-    env.setdefault("LC_CTYPE", "en_US.UTF-8")
-    proc = subprocess.run(
-        ["pbpaste"],
-        capture_output=True,
-        env=env,
-        check=False,
-    )
-    if proc.returncode != 0:
+    """读取系统剪贴板内容（兼容 macOS pbpaste、Windows Get-Clipboard 与 Linux wl-paste/xclip）。"""
+    if sys.platform == "darwin":
+        env = dict(os.environ)
+        env.setdefault("LANG", "en_US.UTF-8")
+        env.setdefault("LC_CTYPE", "en_US.UTF-8")
+        try:
+            proc = subprocess.run(
+                ["pbpaste"],
+                capture_output=True,
+                env=env,
+                timeout=4,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.decode("utf-8", errors="replace")
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
         return ""
-    return proc.stdout.decode("utf-8", errors="replace")
+
+    if sys.platform == "win32":
+        ps_bin = "powershell" if shutil.which("powershell") else (shutil.which("pwsh") or "powershell")
+        try:
+            proc = subprocess.run(
+                [ps_bin, "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.decode("utf-8", errors="replace")
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return ""
+
+    if shutil.which("wl-paste"):
+        try:
+            proc = subprocess.run(
+                ["wl-paste", "--no-newline"],
+                capture_output=True,
+                timeout=4,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.decode("utf-8", errors="replace")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if shutil.which("xclip"):
+        try:
+            proc = subprocess.run(
+                ["xclip", "-o", "-selection", "clipboard"],
+                capture_output=True,
+                timeout=4,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.decode("utf-8", errors="replace")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return ""
 
 
 def write_macos_clipboard(text: str) -> bool:
-    """将文本写入 macOS 系统剪贴板（pbcopy）。"""
-    if sys.platform != "darwin":
+    """将文本写入系统剪贴板（兼容 macOS pbcopy、Windows Set-Clipboard/clip 与 Linux wl-copy/xclip）。"""
+    data = text.encode("utf-8")
+    if sys.platform == "darwin":
+        env = dict(os.environ)
+        env.setdefault("LANG", "en_US.UTF-8")
+        env.setdefault("LC_CTYPE", "en_US.UTF-8")
+        try:
+            proc = subprocess.run(
+                ["pbcopy"],
+                input=data,
+                capture_output=True,
+                env=env,
+                timeout=4,
+                check=False,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    if sys.platform == "win32":
+        ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+        if ps_bin:
+            try:
+                proc = subprocess.run(
+                    [ps_bin, "-NoProfile", "-NonInteractive", "-Command", "$input | Set-Clipboard"],
+                    input=data,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if shutil.which("clip"):
+            try:
+                proc = subprocess.run(["clip"], input=data, capture_output=True, timeout=4, check=False)
+                return proc.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
         return False
-    env = dict(os.environ)
-    env.setdefault("LANG", "en_US.UTF-8")
-    env.setdefault("LC_CTYPE", "en_US.UTF-8")
-    try:
-        proc = subprocess.run(
-            ["pbcopy"],
-            input=text.encode("utf-8"),
-            capture_output=True,
-            env=env,
-            check=False,
-        )
-        return proc.returncode == 0
-    except OSError:
-        return False
+
+    if shutil.which("wl-copy"):
+        try:
+            proc = subprocess.run(["wl-copy"], input=data, capture_output=True, timeout=4, check=False)
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if shutil.which("xclip"):
+        try:
+            proc = subprocess.run(
+                ["xclip", "-selection", "clipboard"],
+                input=data,
+                capture_output=True,
+                timeout=4,
+                check=False,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return False
 
 
 def diagnose_cookie_failure(raw: str) -> str:
-    """针对解析失败生成无敏感值泄露的精准中文排障提示。"""
+    """针对解析失败生成无敏感值泄露的精准排障提示。"""
     stripped = raw.strip()
     if not stripped:
-        return "剪贴板为空，请先去浏览器 gemini.google.com 的 Network 面板右键请求选择 Copy -> Copy as cURL。"
+        return i18n.tr("剪贴板为空，请先去浏览器 gemini.google.com 的 Network 面板右键请求选择 Copy -> Copy as cURL。")
     curl_stripped = re.sub(r"^\s*[$%#>]\s+(?=curl\b)", "", stripped, flags=re.I)
     if re.search(r"^\s*curl\b", curl_stripped, re.I):
         host_match = re.search(r"(https?://[A-Za-z0-9.-]+(?::\d+)?)", curl_stripped, re.I)
-        host_desc = host_match.group(1) if host_match else "目标站点"
-        return (
+        host_desc = host_match.group(1) if host_match else i18n.tr("目标站点")
+        return i18n.tr(
             f"检测到发往 {host_desc} 的 cURL 命令，但其中未包含 Cookie（`-b` 或 `-H 'cookie:'`）。"
             "请改选发往 gemini.google.com 的主页面或接口请求再点 Copy -> Copy as cURL。"
         )
     if "fetch(" in stripped:
-        return (
+        return i18n.tr(
             "检测到浏览器 Copy as fetch 代码，Chrome 的 Copy as fetch 默认不包含 Cookie"
             "（只有 credentials: include）。请改选 Copy -> Copy as cURL 或 Copy as fetch (Node.js)。"
         )
     if re.match(r"^(?:agx|agx)\b", stripped, re.I) or (len(stripped) <= 100 and "=" not in stripped):
         preview = stripped if len(stripped) <= 60 else stripped[:57] + "..."
-        return (
+        return i18n.tr(
             f"当前输入内容是 {preview!r}（不是 Cookie）。"
             "这通常是因为刚复制了终端命令覆盖了剪贴板；若处于监听模式，请保持终端不要关，切回浏览器重新右键点 Copy -> Copy as cURL。"
         )
     line_count = len(stripped.splitlines())
-    return (
+    return i18n.tr(
         f"未能从输入中解析出有效 Google 登录 Cookie（共 {len(stripped)} 字符 / {line_count} 行）。"
         "请确认在已登录的 gemini.google.com 页面打开开发者工具 Network 面板，"
         "选中发往 gemini.google.com 的请求，右键 Copy -> Copy as cURL。"
@@ -6156,9 +6430,9 @@ def read_raw_cookie_source(args: argparse.Namespace, allow_clipboard: bool) -> s
         return args.cookie_text
     if not sys.stdin.isatty():
         return sys.stdin.read()
-    if allow_clipboard and sys.platform == "darwin":
+    if allow_clipboard and _has_system_clipboard():
         return read_macos_clipboard()
-    print("请提供 Cookie 字符串、--file PATH 或 --from-stdin。", file=sys.stderr)
+    print(i18n.tr("请提供 Cookie 字符串、--file PATH 或 --from-stdin。"), file=sys.stderr)
     return None
 
 
@@ -6173,54 +6447,61 @@ def save_cookie_and_report(raw: str, allow_non_google: bool = False) -> bool:
     if not allow_non_google and not has_google_session_cookie(normalized):
         keys_preview = ", ".join(list(cookies.keys())[:6])
         print(
-            f"仅解析到非 Google 登录字段 ({keys_preview})，缺少 __Secure-1PSID / SAPISID 等核心会话 Cookie，"
-            "已保护原 cookie.txt 不被覆盖。请确认从已登录的 gemini.google.com 请求执行 Copy as cURL。",
+            i18n.tr(
+                f"仅解析到非 Google 登录字段 ({keys_preview})，缺少 __Secure-1PSID / SAPISID 等核心会话 Cookie，"
+                "已保护原 cookie.txt 不被覆盖。请确认从已登录的 gemini.google.com 请求执行 Copy as cURL。"
+            ),
             file=sys.stderr,
         )
         return False
 
     write_secret_file(COOKIE_FILE, normalized + "\n")
     health = check_cookie_health(cookies)
-    print(f"已规范化并保存 {health['total_keys']} 个 Cookie 到 {COOKIE_FILE} (权限 0600)")
-    print(
-        f"核心登录 Cookie: {'完整' if health['core_ok'] else '缺少 ' + ', '.join(health['missing_core'])}"
+    print(i18n.tr(f"已规范化并保存 {health['total_keys']} 个 Cookie 到 {COOKIE_FILE} (权限 0600)"))
+    core_st = i18n.tr("完整") if health["core_ok"] else i18n.tr(f"缺少 {', '.join(health['missing_core'])}")
+    print(i18n.tr(f"核心登录 Cookie: {core_st}"))
+    sign_st = (
+        i18n.tr(f"可用 ({health['sapisidhash_source']})")
+        if health["signing_ok"]
+        else i18n.tr(f"缺少 {', '.join(health['missing_signing'])}")
     )
-    print(
-        f"WebChannel 签名字段: "
-        f"{'可用 (' + health['sapisidhash_source'] + ')' if health['signing_ok'] else '缺少 ' + ', '.join(health['missing_signing'])}"
-    )
+    print(i18n.tr(f"WebChannel 签名字段: {sign_st}"))
     return True
 
 
 def _wait_for_clipboard_cookie(wait_seconds: int, require_new: bool = False) -> str | None:
-    """在 macOS 终端实时监听剪贴板，捕获到有效 Google Cookie 立即返回并打印进度与心跳。"""
+    """在终端实时监听系统剪贴板，捕获到有效 Google Cookie 立即返回并打印进度与心跳。"""
     current = read_macos_clipboard()
     if not require_new:
         parsed = parse_cookie_input(current)
         if parsed and has_google_session_cookie(parsed):
             print(
-                f"当前剪贴板已包含 Google 登录态 Cookie（共 {len(cookie_to_dict(parsed))} 个键），"
-                "正在保存并同步配置...",
+                i18n.tr(
+                    f"当前剪贴板已包含 Google 登录态 Cookie（共 {len(cookie_to_dict(parsed))} 个键），"
+                    "正在保存并同步配置..."
+                ),
                 flush=True,
             )
             return current
         if current.strip():
             if not parsed:
-                print(f"[当前剪贴板未命中] {diagnose_cookie_failure(current)}", flush=True)
+                print(i18n.tr(f"[当前剪贴板未命中] {diagnose_cookie_failure(current)}"), flush=True)
             else:
                 keys = list(cookie_to_dict(parsed).keys())
                 print(
-                    f"[当前剪贴板未命中] 仅提取到 {len(keys)} 个非登录键 ({', '.join(keys[:6])})，"
-                    "缺少 Google 登录核心 Cookie。",
+                    i18n.tr(
+                        f"[当前剪贴板未命中] 仅提取到 {len(keys)} 个非登录键 ({', '.join(keys[:6])})，"
+                        "缺少 Google 登录核心 Cookie。"
+                    ),
                     flush=True,
                 )
 
     print("", flush=True)
-    print(f"正在实时监听剪贴板（最多等待 {wait_seconds} 秒，按 Ctrl+C 可随时取消）...", flush=True)
-    print("请切到浏览器已登录的 https://gemini.google.com/agent：", flush=True)
-    print("  1. 打开开发者工具 (Command + Option + I) -> 切到 Network 面板并刷新页面；", flush=True)
-    print("  2. 点击任意发往 gemini.google.com 的请求（如 agent 或 batchexecute）；", flush=True)
-    print("  3. 右键该请求 -> Copy -> Copy as cURL（复制完切回终端即自动开始同步）。", flush=True)
+    print(i18n.tr(f"正在实时监听剪贴板（最多等待 {wait_seconds} 秒，按 Ctrl+C 可随时取消）..."), flush=True)
+    print(i18n.tr("请切到浏览器已登录的 https://gemini.google.com/agent："), flush=True)
+    print(i18n.tr("  1. 打开开发者工具 (Command + Option + I) -> 切到 Network 面板并刷新页面；"), flush=True)
+    print(i18n.tr("  2. 点击任意发往 gemini.google.com 的请求（如 agent 或 batchexecute）；"), flush=True)
+    print(i18n.tr("  3. 右键该请求 -> Copy -> Copy as cURL（复制完切回终端即自动开始同步）。"), flush=True)
 
     start_ts = time.monotonic()
     deadline = start_ts + wait_seconds
@@ -6236,7 +6517,9 @@ def _wait_for_clipboard_cookie(wait_seconds: int, require_new: bool = False) -> 
                 if now >= next_heartbeat:
                     elapsed = int(now - start_ts)
                     print(
-                        f"仍在等待剪贴板更新... ({elapsed}s / {wait_seconds}s，复制发往 gemini.google.com 的 Copy as cURL 后会自动继续)",
+                        i18n.tr(
+                            f"仍在等待剪贴板更新... ({elapsed}s / {wait_seconds}s，复制发往 gemini.google.com 的 Copy as cURL 后会自动继续)"
+                        ),
                         flush=True,
                     )
                     next_heartbeat = now + 15.0
@@ -6250,7 +6533,7 @@ def _wait_for_clipboard_cookie(wait_seconds: int, require_new: bool = False) -> 
             parsed_cand = parse_cookie_input(candidate)
             if not parsed_cand:
                 print(
-                    f"[检测到剪贴板更新，长度 {len(candidate)}] {diagnose_cookie_failure(candidate)}",
+                    i18n.tr(f"[检测到剪贴板更新，长度 {len(candidate)}] {diagnose_cookie_failure(candidate)}"),
                     flush=True,
                 )
                 continue
@@ -6259,24 +6542,26 @@ def _wait_for_clipboard_cookie(wait_seconds: int, require_new: bool = False) -> 
             if not has_google_session_cookie(parsed_cand):
                 keys = list(cand_dict.keys())
                 print(
-                    f"[检测到剪贴板更新] 提取到 {len(keys)} 个 Cookie 键 ({', '.join(keys[:6])})，"
-                    "但缺少 Google 登录核心字段 (__Secure-1PSID / SAPISID 等)，"
-                    "请确认选的是发往 gemini.google.com 的已登录请求。",
+                    i18n.tr(
+                        f"[检测到剪贴板更新] 提取到 {len(keys)} 个 Cookie 键 ({', '.join(keys[:6])})，"
+                        "但缺少 Google 登录核心字段 (__Secure-1PSID / SAPISID 等)，"
+                        "请确认选的是发往 gemini.google.com 的已登录请求。"
+                    ),
                     flush=True,
                 )
                 continue
 
             print(
-                f"已捕获包含 Google 登录态的 Cookie（共 {len(cand_dict)} 个键），正在保存并同步配置...",
+                i18n.tr(f"已捕获包含 Google 登录态的 Cookie（共 {len(cand_dict)} 个键），正在保存并同步配置..."),
                 flush=True,
             )
             return candidate
     except KeyboardInterrupt:
-        print("\n已取消剪贴板监听。", file=sys.stderr)
+        print("\n" + i18n.tr("已取消剪贴板监听。"), file=sys.stderr)
         return None
 
     print(
-        f"等待超时（{wait_seconds} 秒）：未在剪贴板检测到包含 Google 登录态的有效 Cookie/cURL。",
+        i18n.tr(f"等待超时（{wait_seconds} 秒）：未在剪贴板检测到包含 Google 登录态的有效 Cookie/cURL。"),
         file=sys.stderr,
     )
     return None
@@ -6348,11 +6633,11 @@ def cmd_login(args: argparse.Namespace) -> int:
         prof_arg = getattr(args, "profile", None) or (str(auth_cfg.get("profile") or "").strip() or None)
         cfg_auto_refresh = bool(auth_cfg.get("auto_refresh", True)) and not getattr(args, "no_auto_refresh", False)
         try:
-            b_disp = "本地已安装的 Chromium 系" if b_name == "auto" else f"本机 {b_name} "
+            b_disp = i18n.tr("本地已安装的 Chromium 系") if b_name == "auto" else i18n.tr(f"本机 {b_name} ")
             print(pal.meta(f"正在扫描{b_disp}浏览器的 Google 登录会话 (仅只读 .google.com 白名单键)..."), flush=True)
             sessions = _cc.scan_chrome_google_sessions(browser=b_name, profile=prof_arg)
             if not sessions:
-                raise RuntimeError(f"在 {b_name} 中未检测到已登录的 Google 会话 Cookie。")
+                raise RuntimeError(i18n.tr(f"在 {b_name} 中未检测到已登录的 Google 会话 Cookie。"))
 
             for cand in sessions:
                 acct_hint = f" · {mask_secret(cand['user_name'], bool(args.show_secrets))}" if cand["user_name"] else ""
@@ -6398,11 +6683,15 @@ def cmd_login(args: argparse.Namespace) -> int:
             print(pal.warn(f"自动扫描本地 Chrome 未命中 ({exc})，已回退至剪贴板捕获模式...\n"), flush=True)
 
     has_explicit_source = bool(args.file or args.from_stdin or args.cookie_text)
-    interactive_clipboard = not has_explicit_source and sys.stdin.isatty() and sys.platform == "darwin"
+    has_clip = _has_system_clipboard()
+    interactive_clipboard = not has_explicit_source and sys.stdin.isatty() and has_clip
 
     if args.wait or args.wait_new:
-        if sys.platform != "darwin":
-            print("--wait 剪贴板监听模式仅支持 macOS；请改用 --chrome、--from-stdin 或 --file。", file=sys.stderr)
+        if not has_clip:
+            print(
+                i18n.tr("--wait 剪贴板监听模式需要系统剪贴板工具（pbpaste / Get-Clipboard / wl-paste / xclip）；请改用 --chrome、--from-stdin 或 --file。"),
+                file=sys.stderr,
+            )
             return 1
         raw = _wait_for_clipboard_cookie(args.wait_seconds, require_new=bool(args.wait_new))
     elif interactive_clipboard and not args.no_wait:
@@ -6428,8 +6717,10 @@ def cmd_login(args: argparse.Namespace) -> int:
             save_state(disk)
     if not state.get("logged_in") and not args.allow_unauth:
         print(
-            "警告: 已保存 Cookie，但服务端判定当前会话未登录或已过期。"
-            "请确认浏览器已登录 https://gemini.google.com/agent 后重新运行 `agx login`。",
+            i18n.tr(
+                "警告: 已保存 Cookie，但服务端判定当前会话未登录或已过期。"
+                "请确认浏览器已登录 https://gemini.google.com/agent 后重新运行 `agx login`。"
+            ),
             file=sys.stderr,
         )
         return 1
@@ -6768,42 +7059,57 @@ def cmd_status(args: argparse.Namespace) -> int:
     default_model_label = _resolve_default_model_label(defaults, state)
 
     print(pal.header("agx 本地状态"))
-    print(f"Cookie 文件: {COOKIE_FILE} ({pal.ok('存在') if COOKIE_FILE.exists() else pal.warn('不存在')})")
+    print(i18n.tr(f"Cookie 文件: {COOKIE_FILE} ({pal.ok('存在') if COOKIE_FILE.exists() else pal.warn('不存在')})"))
     print(
-        f"Cookie 状态: 共 {health['total_keys']} 个键 | "
-        f"核心登录={pal.ok('完整') if health['core_ok'] else pal.warn('不完整')} | "
-        f"WebChannel签名={pal.ok('可用') if health['signing_ok'] else pal.warn('不可用')}"
+        i18n.tr(
+            f"Cookie 状态: 共 {health['total_keys']} 个键 | "
+            f"核心登录={pal.ok('完整') if health['core_ok'] else pal.warn('不完整')} | "
+            f"WebChannel签名={pal.ok('可用') if health['signing_ok'] else pal.warn('不可用')}"
+        )
     )
+    auto_lbl = i18n.tr("(自动)")
     if not state.get("synced_at"):
         print(pal.warn("同步缓存: 尚未初始化（请运行 `agx login` 完成首次同步）"))
         print(
-            f"默认配置: 模型={pal.model(default_model_label)} | input={defaults['model']} | "
-            f"mode_id={defaults['mode_id'] or '(自动)'} | "
-            f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+            i18n.tr(
+                f"默认配置: 模型={pal.model(default_model_label)} | input={defaults['model']} | "
+                f"mode_id={defaults['mode_id'] or auto_lbl} | "
+                f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+            )
         )
         return 0
 
     logged_in = bool(state.get("logged_in"))
-    print(f"上次同步: {pal.meta(str(state.get('synced_at', '')))} | 登录状态: {pal.ok('已登录') if logged_in else pal.warn('未登录')}")
+    print(
+        i18n.tr(
+            f"上次同步: {pal.meta(str(state.get('synced_at', '')))} | 登录状态: {pal.ok('已登录') if logged_in else pal.warn('未登录')}"
+        )
+    )
     if state.get("email") or state.get("gaia_id"):
         print(
-            f"账号标识: email={mask_secret(state.get('email', ''), args.show_secrets)} | "
-            f"authuser={state.get('authuser', '0')} | rpc_prefix={state.get('rpc_prefix', DEFAULT_RPC_PREFIX)}"
+            i18n.tr(
+                f"账号标识: email={mask_secret(state.get('email', ''), args.show_secrets)} | "
+                f"authuser={state.get('authuser', '0')} | rpc_prefix={state.get('rpc_prefix', DEFAULT_RPC_PREFIX)}"
+            )
         )
     print(
-        f"默认配置: 模型={pal.model(default_model_label)} | input={defaults['model']} | "
-        f"mode_id={defaults['mode_id'] or '(自动)'} | "
-        f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+        i18n.tr(
+            f"默认配置: 模型={pal.model(default_model_label)} | input={defaults['model']} | "
+            f"mode_id={defaults['mode_id'] or auto_lbl} | "
+            f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+        )
     )
     last_conv = state.get("last_conversation")
     if isinstance(last_conv, dict) and last_conv.get("conversationId"):
         print(
-            f"最近会话: {pal.meta('conversationId=' + str(last_conv.get('conversationId')))} | "
-            f"{pal.meta('parentRequestId=' + str(last_conv.get('parentRequestId', '-')))} | "
-            f"{pal.meta('parentResponseId=' + str(last_conv.get('parentResponseId', '-')))}"
+            i18n.tr(
+                f"最近会话: {pal.meta('conversationId=' + str(last_conv.get('conversationId')))} | "
+                f"{pal.meta('parentRequestId=' + str(last_conv.get('parentRequestId', '-')))} | "
+                f"{pal.meta('parentResponseId=' + str(last_conv.get('parentResponseId', '-')))}"
+            )
         )
     else:
-        print(f"最近会话: {pal.meta('(无)')}")
+        print(i18n.tr(f"最近会话: {pal.meta('(无)')}"))
     try:
         import account_pool as ap
 
@@ -6852,10 +7158,13 @@ def cmd_models(args: argparse.Namespace) -> int:
     default_model_label = _resolve_default_model_label(defaults, state)
 
     print(pal.header("当前默认配置 (用 `agx use ...` 修改)"))
+    auto_lbl = i18n.tr("(自动)")
     print(
-        f"  模型={pal.model(default_model_label)} | input={defaults['model']} | "
-        f"mode_id={defaults['mode_id'] or '(自动)'} | "
-        f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+        i18n.tr(
+            f"  模型={pal.model(default_model_label)} | input={defaults['model']} | "
+            f"mode_id={defaults['mode_id'] or auto_lbl} | "
+            f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+        )
     )
 
     print("")
@@ -6883,7 +7192,7 @@ def cmd_models(args: argparse.Namespace) -> int:
     print(pal.header("支持的 --model / -m 模型类别别名（含真实模型代号直选）"))
     for alias, (enum_name, proto_num) in MODE_CATEGORY_SPECS.items():
         live_names = cat_to_live_names.get(enum_name, [])
-        live_suffix = f"  当前账号: {', '.join(live_names)}" if live_names else ""
+        live_suffix = i18n.tr(f"  当前账号: {', '.join(live_names)}") if live_names else ""
         print(
             f"  - {alias:14s} -> {enum_name} (525001261.field 15 = {proto_num})"
             f"{pal.model(live_suffix)}"
@@ -6916,8 +7225,10 @@ def cmd_use(args: argparse.Namespace) -> int:
         eff = get_effective_defaults(state)
         label = _resolve_default_model_label(eff, state)
         print(
-            f"{pal.ok('已重置为内置默认配置:')} 模型={pal.model(label)} | "
-            f"effort={eff['effort']} | mode={eff['mode']} | feature={eff['feature_mode']}"
+            i18n.tr(
+                f"{pal.ok('已重置为内置默认配置:')} 模型={pal.model(label)} | "
+                f"effort={eff['effort']} | mode={eff['mode']} | feature={eff['feature_mode']}"
+            )
         )
         return 0
 
@@ -6984,10 +7295,13 @@ def cmd_use(args: argparse.Namespace) -> int:
     eff = get_effective_defaults(state)
     label = _resolve_default_model_label(eff, state)
     prefix = pal.ok("已更新默认配置:") if changed else pal.header("当前默认配置:")
+    auto_lbl = i18n.tr("(自动)")
     print(
-        f"{prefix} 模型={pal.model(label)} | input={eff['model']} | "
-        f"mode_id={eff['mode_id'] or '(自动)'} | "
-        f"effort={eff['effort']} | mode={eff['mode']} | feature={eff['feature_mode']}"
+        i18n.tr(
+            f"{prefix} 模型={pal.model(label)} | input={eff['model']} | "
+            f"mode_id={eff['mode_id'] or auto_lbl} | "
+            f"effort={eff['effort']} | mode={eff['mode']} | feature={eff['feature_mode']}"
+        )
     )
     return 0
 
@@ -7021,11 +7335,11 @@ def cmd_chat(args: argparse.Namespace) -> int:
 
     if prompt is None or prompt == "-":
         if sys.stdin.isatty():
-            print("请提供提示词，例如: agx chat \"你好\"，或通过管道传入。", file=sys.stderr)
+            print(i18n.tr('请提供提示词，例如: agx chat "你好"，或通过管道传入。'), file=sys.stderr)
             return 1
         prompt = sys.stdin.read().strip()
     if not prompt:
-        print("提示词不能为空。", file=sys.stderr)
+        print(i18n.tr("提示词不能为空。"), file=sys.stderr)
         return 1
 
     cookie_str, state = _load_initial_auth_with_pool()
@@ -7054,8 +7368,10 @@ def cmd_chat(args: argparse.Namespace) -> int:
 
     if not state.get("logged_in") and not args.allow_unauth:
         print(
-            "当前状态为未登录。请先运行 `agx login` 自动连接本机 Chrome（或从剪贴板导入），"
-            "或传入 --allow-unauth 仅做协议层探活。",
+            i18n.tr(
+                "当前状态为未登录。请先运行 `agx login` 自动连接本机 Chrome（或从剪贴板导入），"
+                "或传入 --allow-unauth 仅做协议层探活。"
+            ),
             file=sys.stderr,
         )
         return 1
@@ -7192,6 +7508,11 @@ def cmd_chat(args: argparse.Namespace) -> int:
             "thoughts": list(summary.get("thoughts") or []),
             "status_updates": list(summary.get("status_updates") or []),
             "code_blocks": extract_code_blocks(raw_ans),
+            "rendered_svgs": (
+                [{k: v for k, v in it.items() if k != "png_base64"} for it in __import__("svg_render").render_svgs_for_return(raw_ans)]
+                if ("<svg" in raw_ans.lower() or "image/svg+xml" in raw_ans.lower())
+                else []
+            ),
             "interactive_prompts": list(summary.get("interactive_prompts") or []),
             "errors": list(summary.get("errors") or []),
             "timed_out": bool(res.get("timed_out")),
@@ -7322,7 +7643,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
         cur_prompt = chosen_reply
         cur_images = []
         cur_attachments = None
-        print(pal.accent(f"\n❯ 已提交选择，正在继续对话…\n"), flush=True)
+        print(pal.accent("\n" + i18n.tr("❯ 已提交选择，正在继续对话…") + "\n"), flush=True)
 
 
 def parse_maziqc_conversations(parsed: Any) -> tuple[list[dict[str, Any]], str]:
@@ -7378,7 +7699,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         print("")
 
     if not state.get("logged_in") and not args.allow_unauth:
-        print("当前状态为未登录，请先执行 `agx login` 或加 --allow-unauth 探活。", file=sys.stderr)
+        print(i18n.tr("当前状态为未登录，请先执行 `agx login` 或加 --allow-unauth 探活。"), file=sys.stderr)
         return 1
 
     import interactive_support as _isup
@@ -7405,11 +7726,13 @@ def cmd_list(args: argparse.Namespace) -> int:
 
     convs = list(res.get("conversations") or [])
     next_token = str(res.get("next_page_token") or "")
-    label = "全部会话" if args.all else "Agent 会话"
+    label = i18n.tr("全部会话") if args.all else i18n.tr("Agent 会话")
     print(pal.header(f"获取到 {label} 列表 ({len(convs)} 条):"))
     for item in convs:
         pin_tag = pal.warn(" [置顶]") if item.get("pinned") else ""
-        print(f"  - {pal.meta(item['id'])}: {item['title']}{pin_tag}")
+        raw_t = str(item.get("title") or "")
+        disp_t = i18n.tr("(无标题)") if raw_t in ("", "(无标题)") else raw_t
+        print(f"  - {pal._wrap('2', str(item['id']))}: {disp_t}{pin_tag}")
     if next_token:
         print(pal.meta(f"  (还有更多会话，nextPageToken={mask_secret(next_token, False)})"))
     return 0 if http_status == "200" else 1
@@ -7445,6 +7768,7 @@ REPL_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/history", "查看本轮交互提问历史"),
     ("/list", "从服务端拉取近期 Agent 会话列表"),
     ("/sync", "重新抓取页面配置、XSRF 与实时模型"),
+    ("/lang", "查看或切换界面语言（auto/en/zh-CN/zh-TW/ja/ko/es/fr/de）"),
     ("/clear", "清屏并重绘欢迎卡片"),
     ("/exit", "退出交互模式"),
     ("/quit", "退出交互模式"),
@@ -7459,6 +7783,7 @@ KNOWN_SUBCOMMANDS = frozenset({
     "models",
     "use",
     "config",
+    "lang",
     "chat",
     "list",
     "resume",
@@ -7595,7 +7920,10 @@ class ReplSession:
 
         turns = resolved.get("turns") or []
         title_part = f" · {resolved['title']}" if resolved.get("title") else ""
-        print(f"{pal.ok('✓')} 已接续会话: {pal.model(self.conv_id)}{title_part} ({len(turns)} 轮历史)")
+        resume_line = i18n.tr(f"{pal.ok('✓')} 已接续会话: __AGX_CONV_REF__ ({len(turns)} 轮历史)").replace(
+            "__AGX_CONV_REF__", f"{pal.model(self.conv_id)}{title_part}"
+        )
+        print(resume_line)
         self.last_prompts = []
         if print_history and turns:
             for item in turns[-3:]:
@@ -7605,7 +7933,7 @@ class ReplSession:
                 d_txt = str(item.get("display_text") or "").strip()
                 if d_txt:
                     a_snip = d_txt.replace("\n", " ")[:180]
-                    print(f"  {pal.meta('✦ ' + a_snip)}")
+                    print(f"  {pal._wrap('2', '✦ ' + a_snip)}")
             last_t = turns[-1]
             if last_t.get("display_text"):
                 self.last_answer_text = str(last_t["display_text"])
@@ -7640,13 +7968,14 @@ class ReplSession:
 
     def render_toolbar_text(self) -> str:
         """生成底部状态栏纯字符串（带 ANSI 颜色，供 prompt_toolkit 与校验复用）。"""
-        sess_tag = f"续聊:{self.conv_id[:12]}" if self.conv_id else "新会话"
+        sess_tag = i18n.tr(f"续聊:{self.conv_id[:12]}") if self.conv_id else i18n.tr("新会话")
+        hint_tag = i18n.tr("[Shift+Tab 换effort · Ctrl+O 切换思考 · / 命令]")
         bar = (
             f" {self.current_model_display()} | effort:{self.effort} | "
             f"think:{self.thinking_mode} | {self.mode} | {sess_tag}   "
-            "[Shift+Tab 换effort · Ctrl+O 切换思考 · / 命令]"
+            f"{hint_tag}"
         )
-        return self.pal.meta(bar)
+        return self.pal._wrap("2", bar)
 
     def send_prompt(self, prompt_text: str) -> int:
         """发送一轮交互对话并在结束后更新续聊上下文与本地历史记录。"""
@@ -7801,7 +8130,7 @@ class ReplSession:
                 if _isup.has_blocking_prompt(self.last_prompts):
                     chosen = _isup.run_interactive_picker_cli(self.last_prompts, self.pal, only_blocking=True)
                     if chosen:
-                        print(self.pal.accent("\n❯ 已提交选择，正在继续对话…\n"), flush=True)
+                        print(self.pal.accent("\n" + i18n.tr("❯ 已提交选择，正在继续对话…") + "\n"), flush=True)
                         return self.send_prompt(chosen)
             except Exception:  # noqa: BLE001
                 pass
@@ -7810,21 +8139,22 @@ class ReplSession:
     def _print_help(self) -> None:
         pal = self.pal
         print(pal.header("交互命令与快捷键"))
-        print(f"  {pal.accent('/m, /model [代号]')}      查看或热切模型（如 /m carbon、/m neon、/m hydrogen）")
-        print(f"  {pal.accent('/e, /effort [档位]')}     切换思考强度（auto / low / medium / high / max）")
-        print(f"  {pal.accent('/think [模式]')}          切换思考过程显示（expanded / compact / off）")
-        print(f"  {pal.accent('/md, /markdown [模式]')}  切换去 Markdown 策略（auto / plain / raw）")
-        print(f"  {pal.accent('/mode [通道]')}           切换通道（http / webchannel）")
-        print(f"  {pal.accent('/feature [子模式]')}      切换 Agent 子模式（auto / remy / janus / vesper / chat）")
-        print(f"  {pal.accent('/gw, /key [子命令]')}     查看/生成 Vertex AI 网关配置、API Key 与调用代码")
-        print(f"  {pal.accent('/copy')}                  复制最近一次助手回复到系统剪贴板")
-        print(f"  {pal.accent('/new')}                   开启全新会话（保留当前模型与参数）")
-        print(f"  {pal.accent('/continue [ID/URL]')}     恢复最近会话，或接续指定 ID / 网页URL / 分享链接")
-        print(f"  {pal.accent('/pick [编号]')}           交互选择最近一轮的选择题、确认卡或推荐追问")
-        print(f"  {pal.accent('/save')}                  将当前模型/effort/通道保存为全局默认")
-        print(f"  {pal.accent('/models /status /list')}  查看可用模型 / 当前状态 / 远端会话列表")
-        print(f"  {pal.accent('/history /sync /clear')}  查看本轮历史 / 刷新登录同步 / 清屏")
-        print(f"  {pal.accent('/exit, /quit, /q')}       退出交互模式（以 // 开头可发送字面 / 文本）")
+        print(f"  {pal.accent('/m, /model [代号]')}      {i18n.tr('查看或热切模型（如 /m carbon、/m neon、/m hydrogen）')}")
+        print(f"  {pal.accent('/e, /effort [档位]')}     {i18n.tr('切换思考强度（auto / low / medium / high / max）')}")
+        print(f"  {pal.accent('/think [模式]')}          {i18n.tr('切换思考过程显示（expanded / compact / off）')}")
+        print(f"  {pal.accent('/md, /markdown [模式]')}  {i18n.tr('切换去 Markdown 策略（auto / plain / raw）')}")
+        print(f"  {pal.accent('/mode [通道]')}           {i18n.tr('切换通道（http / webchannel）')}")
+        print(f"  {pal.accent('/feature [子模式]')}      {i18n.tr('切换 Agent 子模式（auto / remy / janus / vesper / chat）')}")
+        print(f"  {pal.accent('/gw, /key [子命令]')}     {i18n.tr('查看/生成 Vertex AI 网关配置、API Key 与调用代码')}")
+        print(f"  {pal.accent('/copy')}                  {i18n.tr('复制最近一次助手回复到系统剪贴板')}")
+        print(f"  {pal.accent('/new')}                   {i18n.tr('开启全新会话（保留当前模型与参数）')}")
+        print(f"  {pal.accent('/continue [ID/URL]')}     {i18n.tr('恢复最近会话，或接续指定 ID / 网页URL / 分享链接')}")
+        print(f"  {pal.accent('/pick [编号]')}           {i18n.tr('交互选择最近一轮的选择题、确认卡或推荐追问')}")
+        print(f"  {pal.accent('/save')}                  {i18n.tr('将当前模型/effort/通道保存为全局默认')}")
+        print(f"  {pal.accent('/lang [代码]')}           {i18n.tr('查看或切换界面语言（auto/en/zh-CN/zh-TW/ja/ko/es/fr/de）')}")
+        print(f"  {pal.accent('/models /status /list')}  {i18n.tr('查看可用模型 / 当前状态 / 远端会话列表')}")
+        print(f"  {pal.accent('/history /sync /clear')}  {i18n.tr('查看本轮历史 / 刷新登录同步 / 清屏')}")
+        print(f"  {pal.accent('/exit, /quit, /q')}       {i18n.tr('退出交互模式（以 // 开头可发送字面 / 文本）')}")
         print(pal.meta('  快捷键: Shift+Tab 换 effort · Ctrl+O 切换 thinking · """ 多行块 · Ctrl+C 中断流式'))
         print("")
 
@@ -7843,9 +8173,35 @@ class ReplSession:
             self._print_help()
             return True
 
+        if cmd_l in ("/lang", "/language"):
+            import user_config as _uc
+
+            if not arg or arg.lower() in ("show", "list", "status"):
+                cur_lang, src = i18n.resolve_ui_lang_with_source()
+                raw_cfg = str(((_uc.load_raw_disk_config().get("ui") or {}).get("lang")) or "auto")
+                print(pal.header("agx 界面语言设置 (CLI / TUI / MCP / 插件下拉菜单)"))
+                print(pal.meta(f"当前生效语言: {cur_lang} ({i18n.LANG_DISPLAY_NAMES.get(cur_lang, cur_lang)}) | 来源={src} | 配置项 ui.lang={raw_cfg}"))
+                for code in i18n.SUPPORTED_LANGS:
+                    mark = pal.accent("✦") if (code == cur_lang and raw_cfg != "auto") or (code == "auto" and raw_cfg == "auto") else " "
+                    eff_note = f" -> {cur_lang}" if code == "auto" else ""
+                    print(f"  {mark} {pal.model(f'{code:8s}')}  {i18n.LANG_DISPLAY_NAMES.get(code, code)}{eff_note}")
+                print("")
+                return True
+            if not i18n.is_valid_lang_choice(arg):
+                valid_s = ", ".join(i18n.SUPPORTED_LANGS)
+                print(pal.warn(f"不支持的语言代码 `{arg}`。可选内置语言: {valid_s}\n"))
+                return True
+            norm_code = i18n.normalize_lang_code(arg)
+            i18n.set_ui_lang(norm_code)
+            cfg_p, saved_val = _uc.set_config_value("ui.lang", norm_code)
+            eff_now, _ = i18n.resolve_ui_lang_with_source()
+            disp = i18n.LANG_DISPLAY_NAMES.get(eff_now, eff_now)
+            print(pal.ok(f"✓ 已切换界面语言为 {saved_val} ({disp}) ({cfg_p})") + "\n")
+            return True
+
         if cmd_l in ("/m", "/model"):
             if not arg:
-                print(f"当前模型: {pal.model(self.current_model_display())}")
+                print(i18n.tr(f"当前模型: {pal.model(self.current_model_display())}"))
                 models = self.state.get("available_models", [])
                 if isinstance(models, list) and models:
                     for item in models:
@@ -7861,20 +8217,20 @@ class ReplSession:
                 self.model = arg
                 self.mode_id = ""
                 disp = format_model_display(cat_enum, mid, self.state)
-                print(f"{pal.ok('✓')} 已切换模型为 {pal.model(disp)} {pal.meta(f'(effort={self.effort})')}\n")
+                print(i18n.tr(f"{pal.ok('✓')} 已切换模型为 {pal.model(disp)} {pal.meta(f'(effort={self.effort})')}") + "\n")
             except ValueError as exc:
                 print(pal.error(f"{exc}\n"))
             return True
 
         if cmd_l in ("/e", "/effort"):
             if not arg:
-                print(f"当前 effort: {pal.model(self.effort)}  {pal.meta('(可选: auto / low / medium / high / max)')}\n")
+                print(i18n.tr(f"当前 effort: {pal.model(self.effort)}  {pal.meta('(可选: auto / low / medium / high / max)')}") + "\n")
                 return True
             try:
                 enum_name, _ = resolve_effort_spec(arg)
                 self.effort = arg
                 short_e = enum_name.removeprefix("THINKING_LEVEL_")
-                print(f"{pal.ok('✓')} 已切换 effort 为 {pal.model(arg)} {pal.meta(f'({short_e})')}\n")
+                print(i18n.tr(f"{pal.ok('✓')} 已切换 effort 为 {pal.model(arg)} {pal.meta(f'({short_e})')}") + "\n")
             except ValueError as exc:
                 print(pal.error(f"{exc}\n"))
             return True
@@ -7888,8 +8244,8 @@ class ReplSession:
                     print(pal.warn("无效思考模式，可选: expanded / compact / off / on\n"))
                     return True
                 self.thinking_mode = norm
-            desc = {"expanded": "实时展开竖线思考块", "compact": "折叠为单行摘要", "off": "隐藏思考内容"}[self.thinking_mode]
-            print(f"{pal.ok('✓')} thinking 模式: {pal.model(self.thinking_mode)} {pal.meta(f'({desc})')}\n")
+            desc = i18n.tr({"expanded": "实时展开竖线思考块", "compact": "折叠为单行摘要", "off": "隐藏思考内容"}[self.thinking_mode])
+            print(i18n.tr(f"{pal.ok('✓')} thinking 模式: {pal.model(self.thinking_mode)} {pal.meta(f'({desc})')}") + "\n")
             return True
 
         if cmd_l in ("/md", "/markdown"):
@@ -7901,7 +8257,7 @@ class ReplSession:
             else:
                 print(pal.warn("无效参数，可选: auto / plain / raw\n"))
                 return True
-            print(f"{pal.ok('✓')} Markdown 排版模式: {pal.model(self.markdown_mode)}\n")
+            print(i18n.tr(f"{pal.ok('✓')} Markdown 排版模式: {pal.model(self.markdown_mode)}") + "\n")
             return True
 
         if cmd_l == "/mode":
@@ -7912,12 +8268,12 @@ class ReplSession:
             else:
                 print(pal.warn("无效通道，可选: http / webchannel\n"))
                 return True
-            print(f"{pal.ok('✓')} 传输通道切换为: {pal.model(self.mode)}\n")
+            print(i18n.tr(f"{pal.ok('✓')} 传输通道切换为: {pal.model(self.mode)}") + "\n")
             return True
 
         if cmd_l == "/feature":
             if not arg:
-                print(f"当前 Agent 子模式: {pal.model(self.feature_mode)} {pal.meta('(可选: auto / remy / janus / vesper / chat)')}\n")
+                print(i18n.tr(f"当前 Agent 子模式: {pal.model(self.feature_mode)} {pal.meta('(可选: auto / remy / janus / vesper / chat)')}") + "\n")
                 return True
             low_f = arg.lower()
             if low_f == "auto":
@@ -7926,7 +8282,7 @@ class ReplSession:
                 print(pal.warn("无效子模式，可选: auto / remy / janus / vesper / chat\n"))
                 return True
             self.feature_mode = low_f
-            print(f"{pal.ok('✓')} Agent 子模式切换为: {pal.model(self.feature_mode)}\n")
+            print(i18n.tr(f"{pal.ok('✓')} Agent 子模式切换为: {pal.model(self.feature_mode)}") + "\n")
             return True
 
         if cmd_l == "/new":
@@ -7970,7 +8326,7 @@ class ReplSession:
                 self.conv_id = str(last["conversationId"])
                 self.parent_req_id = str(last.get("parentRequestId") or "")
                 self.parent_resp_id = str(last.get("parentResponseId") or "")
-                print(f"{pal.ok('✓')} 已接续最近会话: {pal.model(self.conv_id)}\n")
+                print(i18n.tr(f"{pal.ok('✓')} 已接续最近会话: {pal.model(self.conv_id)}") + "\n")
             else:
                 print(pal.warn("本地尚无保存的历史会话坐标。\n"))
             return True
@@ -8014,8 +8370,11 @@ class ReplSession:
             except Exception:  # noqa: BLE001
                 pass
             print(
-                f"{pal.ok('✓')} 已持久化为全局默认: 模型={pal.model(self.current_model_display())} "
-                f"| effort={self.effort} | mode={self.mode}\n"
+                i18n.tr(
+                    f"{pal.ok('✓')} 已持久化为全局默认: 模型={pal.model(self.current_model_display())} "
+                    f"| effort={self.effort} | mode={self.mode}"
+                )
+                + "\n"
             )
             return True
 
@@ -8027,12 +8386,13 @@ class ReplSession:
         if cmd_l == "/status":
             cookies = cookie_to_dict(self.cookie_str)
             health = check_cookie_health(cookies)
-            sess_desc = self.conv_id if self.conv_id else "新会话"
+            sess_desc = self.conv_id if self.conv_id else i18n.tr("新会话")
+            unsynced_lbl = i18n.tr("(未同步)")
             print(pal.header("当前交互会话状态"))
-            print(f"  模型 / 强度: {pal.model(self.current_model_display())} | effort={self.effort} | thinking={self.thinking_mode}")
-            print(f"  通道 / 排版: mode={self.mode} | feature={self.feature_mode} | markdown={self.markdown_mode}")
-            print(f"  会话坐标:    {pal.meta(sess_desc)} | 本次已对话 {len(self.turns)} 轮")
-            print(f"  账号同步:    {self.state.get('synced_at') or '(未同步)'} | Cookie={health['total_keys']} 键")
+            print(i18n.tr(f"  模型 / 强度: {pal.model(self.current_model_display())} | effort={self.effort} | thinking={self.thinking_mode}"))
+            print(i18n.tr(f"  通道 / 排版: mode={self.mode} | feature={self.feature_mode} | markdown={self.markdown_mode}"))
+            print(i18n.tr(f"  会话坐标:    {pal.meta(sess_desc)} | 本次已对话 {len(self.turns)} 轮"))
+            print(i18n.tr(f"  账号同步:    {self.state.get('synced_at') or unsynced_lbl} | Cookie={health['total_keys']} 键"))
             print("")
             return True
 
@@ -8095,7 +8455,7 @@ class ReplSession:
                         return True
                     blk = blocks[-1]
                     if write_macos_clipboard(blk["code"]):
-                        print(f"{pal.ok('✓')} 已复制代码块 #{len(blocks)} ({blk['lang'] or 'code'}, {len(blk['code'])} 字符)\n")
+                        print(i18n.tr(f"{pal.ok('✓')} 已复制代码块 #{len(blocks)} ({blk['lang'] or 'code'}, {len(blk['code'])} 字符)") + "\n")
                     else:
                         print(pal.warn("系统剪贴板不可用（仅 macOS pbcopy 支持）。\n"))
                     return True
@@ -8106,13 +8466,13 @@ class ReplSession:
                         return True
                     blk = blocks[idx - 1]
                     if write_macos_clipboard(blk["code"]):
-                        print(f"{pal.ok('✓')} 已复制代码块 #{idx} ({blk['lang'] or 'code'}, {len(blk['code'])} 字符)\n")
+                        print(i18n.tr(f"{pal.ok('✓')} 已复制代码块 #{idx} ({blk['lang'] or 'code'}, {len(blk['code'])} 字符)") + "\n")
                     else:
                         print(pal.warn("系统剪贴板不可用（仅 macOS pbcopy 支持）。\n"))
                     return True
             if write_macos_clipboard(self.last_answer_text):
-                extra = f"（可用 /copy 1..{len(blocks)} 单独复制代码块）" if blocks else ""
-                print(f"{pal.ok('✓')} 已复制最近一次助手回复到剪贴板 ({len(self.last_answer_text)} 字符){extra}\n")
+                extra = i18n.tr(f"（可用 /copy 1..{len(blocks)} 单独复制代码块）") if blocks else ""
+                print(i18n.tr(f"{pal.ok('✓')} 已复制最近一次助手回复到剪贴板 ({len(self.last_answer_text)} 字符){extra}") + "\n")
             else:
                 print(pal.warn("系统剪贴板不可用（仅 macOS pbcopy 支持）。\n"))
             return True
@@ -8128,7 +8488,7 @@ class ReplSession:
                     print(pal.warn("当前尚无可导出的会话轮次。\n"))
                     return True
                 saved_p = _isup.export_conversation_markdown(self.conv_id, turns_to_export, out_path=arg or None)
-                print(f"{pal.ok('✓')} 已导出 {len(turns_to_export)} 轮对话到: {pal.model(saved_p)}\n")
+                print(i18n.tr(f"{pal.ok('✓')} 已导出 {len(turns_to_export)} 轮对话到: {pal.model(saved_p)}") + "\n")
             except Exception as exc:  # noqa: BLE001
                 print(pal.error(f"导出失败: {exc}\n"))
             return True
@@ -8151,20 +8511,26 @@ class ReplSession:
 def _render_repl_banner(session: ReplSession) -> None:
     """绘制与 Claude Code 一致的圆角边框欢迎卡片（按终端可见宽度精确右对齐）。"""
     pal = session.pal
-    sess_desc = f"续聊 {session.conv_id}" if session.conv_id else "新会话"
+    sess_desc = i18n.tr(f"续聊 {session.conv_id}") if session.conv_id else i18n.tr("新会话")
     model_disp = session.current_model_display()
+    cur_m_lbl = i18n.tr("当前模型:")
+    sess_st_lbl = i18n.tr("会话状态:")
+    chan_lbl = i18n.tr("通道:")
+    fmt_lbl = i18n.tr("排版:")
+    row3_txt = i18n.tr("  /help 命令  /m 换模型  /e 强度  /think 思考  /new 新会话  /exit 退出")
+    row4_txt = i18n.tr('  快捷键: Shift+Tab 换 effort · Ctrl+O 切换 thinking · """ 多行 · Ctrl+C 中断')
 
     raw_rows = [
-        f"  ✦ 当前模型: {model_disp}   effort: {session.effort}   thinking: {session.thinking_mode}",
-        f"  ◎ 会话状态: {sess_desc}   通道: {session.mode}   排版: {session.markdown_mode}",
-        "  /help 命令  /m 换模型  /e 强度  /think 思考  /new 新会话  /exit 退出",
-        '  快捷键: Shift+Tab 换 effort · Ctrl+O 切换 thinking · """ 多行 · Ctrl+C 中断',
+        f"  ✦ {cur_m_lbl} {model_disp}   effort: {session.effort}   thinking: {session.thinking_mode}",
+        f"  ◎ {sess_st_lbl} {sess_desc}   {chan_lbl} {session.mode}   {fmt_lbl} {session.markdown_mode}",
+        row3_txt,
+        row4_txt,
     ]
     styled_rows = [
-        f"  {pal.accent('✦')} 当前模型: {pal.model(model_disp)}   effort: {pal.model(session.effort)}   thinking: {pal.model(session.thinking_mode)}",
-        f"  {pal.meta('◎')} 会话状态: {pal.meta(sess_desc)}   通道: {pal.meta(session.mode)}   排版: {pal.meta(session.markdown_mode)}",
-        pal.meta("  /help 命令  /m 换模型  /e 强度  /think 思考  /new 新会话  /exit 退出"),
-        pal.meta('  快捷键: Shift+Tab 换 effort · Ctrl+O 切换 thinking · """ 多行 · Ctrl+C 中断'),
+        f"  {pal.accent('✦')} {cur_m_lbl} {pal.model(model_disp)}   effort: {pal.model(session.effort)}   thinking: {pal.model(session.thinking_mode)}",
+        f"  {pal._wrap('2', '◎')} {sess_st_lbl} {pal._wrap('2', sess_desc)}   {chan_lbl} {pal._wrap('2', session.mode)}   {fmt_lbl} {pal._wrap('2', session.markdown_mode)}",
+        pal._wrap("2", row3_txt),
+        pal._wrap("2", row4_txt),
     ]
 
     term_w = shutil.get_terminal_size((80, 24)).columns
@@ -8206,7 +8572,7 @@ def _build_prompt_toolkit_components(
                 low = stripped.lower()
                 for cmd_name, desc in REPL_SLASH_COMMANDS:
                     if cmd_name.startswith(low):
-                        yield Completion(cmd_name, start_position=-len(stripped), display_meta=desc)
+                        yield Completion(cmd_name, start_position=-len(stripped), display_meta=i18n.tr(desc))
                 return
 
             cmd_part, _, rest = stripped.partition(" ")
@@ -8267,10 +8633,12 @@ def _build_prompt_toolkit_components(
                     ("new", "创建新 Vertex API Key"),
                     ("rotate", "轮换主 API Key"),
                 ]
+            elif cmd_l in ("/lang", "/language"):
+                candidates = [(code, i18n.LANG_DISPLAY_NAMES.get(code, code)) for code in i18n.SUPPORTED_LANGS]
 
             for cand, meta_desc in candidates:
-                if cand.startswith(sub_low):
-                    yield Completion(cand, start_position=-len(rest_l), display_meta=meta_desc)
+                if cand.lower().startswith(sub_low):
+                    yield Completion(cand, start_position=-len(rest_l), display_meta=i18n.tr(meta_desc))
 
     kb = KeyBindings()
 
@@ -8369,7 +8737,7 @@ def cmd_tui(args: argparse.Namespace) -> int:
 
             return tui_app.run_tui(args)
         except ImportError as exc:
-            print(f"[提示] 未能加载全屏 TUI ({exc})，自动回退经典交互模式。", file=sys.stderr)
+            print(i18n.tr(f"[提示] 未能加载全屏 TUI ({exc})，自动回退经典交互模式。"), file=sys.stderr)
     return _cmd_classic_repl(args)
 
 
@@ -8414,8 +8782,10 @@ def _cmd_classic_repl(args: argparse.Namespace) -> int:
 
     if not state.get("logged_in") and not getattr(args, "allow_unauth", False):
         print(
-            "当前状态为未登录。请运行 `agx login` 自动扫描本机 Chrome 登录态（或复制浏览器 cURL 导入），"
-            "或传入 --allow-unauth 仅做协议层探活。",
+            i18n.tr(
+                "当前状态为未登录。请运行 `agx login` 自动扫描本机 Chrome 登录态（或复制浏览器 cURL 导入），"
+                "或传入 --allow-unauth 仅做协议层探活。"
+            ),
             file=sys.stderr,
         )
         return 1
@@ -8506,12 +8876,19 @@ def _cmd_classic_repl(args: argparse.Namespace) -> int:
 
 
 def _add_color_option(subparser: argparse.ArgumentParser) -> None:
-    subparser.add_argument(
-        "--color",
-        choices=("auto", "always", "never"),
-        default=argparse.SUPPRESS,
-        help="终端颜色模式: auto(TTY 自动开启) / always / never",
-    )
+    if "--color" not in getattr(subparser, "_option_string_actions", {}):
+        subparser.add_argument(
+            "--color",
+            choices=("auto", "always", "never"),
+            default=argparse.SUPPRESS,
+            help="终端颜色模式: auto(TTY 自动开启) / always / never",
+        )
+    if "--lang" not in getattr(subparser, "_option_string_actions", {}):
+        subparser.add_argument(
+            "--lang",
+            default=argparse.SUPPRESS,
+            help="界面显示语言 (auto / en / zh-CN / zh-TW / ja / ko / es / fr / de)",
+        )
 
 
 def _add_chat_runtime_options(subparser: argparse.ArgumentParser) -> None:
@@ -8588,6 +8965,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "always", "never"),
         default="auto",
         help="终端颜色模式: auto(TTY 自动开启) / always / never",
+    )
+    parser.add_argument(
+        "--lang",
+        default=None,
+        help="界面显示语言 (auto / en / zh-CN / zh-TW / ja / ko / es / fr / de)",
     )
     sub = parser.add_subparsers(dest="command", required=False)
 
@@ -8831,7 +9213,9 @@ def build_parser() -> argparse.ArgumentParser:
     except ImportError:
         pass
 
-    return parser
+    i18n.register_lang_subparser(sub, _add_color_option)
+
+    return i18n.localize_argparse(parser)
 
 
 def _route_cli_argv(argv: list[str]) -> list[str] | None:
@@ -8841,10 +9225,10 @@ def _route_cli_argv(argv: list[str]) -> list[str] | None:
     idx = 0
     while idx < len(argv):
         tok = argv[idx]
-        if tok == "--color":
+        if tok in ("--color", "--lang"):
             idx += 2
             continue
-        if tok.startswith("--color="):
+        if tok.startswith(("--color=", "--lang=")):
             idx += 1
             continue
         break
@@ -8861,10 +9245,10 @@ def _active_subcommand_token(routed: list[str]) -> str:
     idx = 0
     while idx < len(routed):
         tok = routed[idx]
-        if tok == "--color":
+        if tok in ("--color", "--lang"):
             idx += 2
             continue
-        if tok.startswith("--color="):
+        if tok.startswith(("--color=", "--lang=")):
             idx += 1
             continue
         return tok
@@ -8872,8 +9256,8 @@ def _active_subcommand_token(routed: list[str]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    routed = _route_cli_argv(raw_argv)
+    cleaned_argv = i18n.bootstrap_cli_lang(argv)
+    routed = _route_cli_argv(cleaned_argv)
     parser = build_parser()
     if routed is None:
         parser.print_help()
@@ -8894,7 +9278,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except Exception as exc:  # noqa: BLE001
-        print(f"执行出错: {exc}", file=sys.stderr)
+        print(i18n.tr(f"执行出错: {exc}"), file=sys.stderr)
         return 1
 
 

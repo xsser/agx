@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import agx_cli as ga
+import i18n
 import model_bridge as mb
 
 PLUGIN_NAME = "agx-relay"
@@ -292,7 +293,7 @@ def build_account_relay_presets(state: dict[str, Any] | None = None) -> list[dic
                 "effort": eff_val,
                 "display": disp,
                 "menu_label": f"Gemini Web · {disp} ({tier_badge})",
-                "short_desc": f"Gemini Web · {disp} ({tier_badge}) — 切换当前会话走轻量 Subagent 省配额转发",
+                "short_desc": i18n.tr(f"Gemini Web · {disp} ({tier_badge}) — 切换当前会话走轻量 Subagent 省配额转发"),
             })
 
     if not presets:
@@ -303,7 +304,7 @@ def build_account_relay_presets(state: dict[str, Any] | None = None) -> list[dic
                 "effort": "max",
                 "display": "4 Carbon",
                 "menu_label": "Gemini Web · 4 Carbon (Deep Think Max)",
-                "short_desc": "Gemini Web · 4 Carbon (Deep Think Max) — 切换当前会话走轻量 Subagent 省配额转发",
+                "short_desc": i18n.tr("Gemini Web · 4 Carbon (Deep Think Max) — 切换当前会话走轻量 Subagent 省配额转发"),
             },
             {
                 "slug": "neon",
@@ -311,7 +312,7 @@ def build_account_relay_presets(state: dict[str, Any] | None = None) -> list[dic
                 "effort": "max",
                 "display": "4 Neon",
                 "menu_label": "Gemini Web · 4 Neon (Extra High)",
-                "short_desc": "Gemini Web · 4 Neon (Extra High) — 切换当前会话走轻量 Subagent 省配额转发",
+                "short_desc": i18n.tr("Gemini Web · 4 Neon (Extra High) — 切换当前会话走轻量 Subagent 省配额转发"),
             },
             {
                 "slug": "hydrogen",
@@ -319,7 +320,7 @@ def build_account_relay_presets(state: dict[str, Any] | None = None) -> list[dic
                 "effort": "auto",
                 "display": "4 Hydrogen",
                 "menu_label": "Gemini Web · 4 Hydrogen (Fast)",
-                "short_desc": "Gemini Web · 4 Hydrogen (Fast) — 切换当前会话走轻量 Subagent 省配额转发",
+                "short_desc": i18n.tr("Gemini Web · 4 Hydrogen (Fast) — 切换当前会话走轻量 Subagent 省配额转发"),
             },
         ]
     return presets
@@ -400,16 +401,23 @@ def _build_picker_skill_md(presets: list[dict[str, str]]) -> str:
     options_lines = []
     for idx, p in enumerate(presets):
         prefix = "(Recommended) " if idx == 0 else ""
-        options_lines.append(f'   - `"{prefix}{p["menu_label"]} — Subagent 省配额转发"` -> `model="{p["model_arg"]}", effort="{p["effort"]}", relay_enabled=True`')
-    options_lines.append('   - `"Gemini Web · Auto (网页自动路由) — Subagent 省配额转发"` -> `model="auto", effort="auto", relay_enabled=True`')
-    options_lines.append('   - `"关闭 Gemini Web 转发（恢复宿主当前模型直答）"` -> `relay_enabled=False`')
+        opt_label = i18n.tr(f'{p["menu_label"]} — Subagent 省配额转发')
+        options_lines.append(f'   - `"{prefix}{opt_label}"` -> `model="{p["model_arg"]}", effort="{p["effort"]}", relay_enabled=True`')
+    auto_opt = i18n.tr("Gemini Web · Auto (网页自动路由) — Subagent 省配额转发")
+    off_opt = i18n.tr("关闭 Gemini Web 转发（恢复宿主当前模型直答）")
+    options_lines.append(f'   - `"{auto_opt}"` -> `model="auto", effort="auto", relay_enabled=True`')
+    options_lines.append(f'   - `"{off_opt}"` -> `relay_enabled=False`')
     joined_opts = "\n".join(options_lines)
+    picker_desc = _sanitize_single_line(
+        i18n.tr("Gemini Web 模型选择器（Subagent 省配额转发）— 弹出单选菜单直选当前账号网页版 Gemini 模型，或在会话中途无损热切模型、绑定历史对话与关闭转发。")
+    )
+    picker_q = i18n.tr("选择当前对话要使用的 Gemini 网页版模型（经轻量 flash_lite Subagent 转发，不耗主模型轮询配额）：")
+    sub_role = i18n.tr("Gemini Web 转发子代理")
 
     return f"""---
 name: gemini-web
 description: >-
-  Gemini Web 模型选择器（Subagent 省配额转发）— 弹出单选菜单直选当前账号网页版 Gemini 模型，
-  或在会话中途无损热切模型、绑定历史对话与关闭转发。
+  {picker_desc}
 ---
 
 # `/gemini-web` — Interactive Model Picker & Lightweight Subagent Relay
@@ -417,7 +425,7 @@ description: >-
 Always determine `host_session_key` from `[Gemini Web Selector Context]` or `<user_information>` `Conversation ID` (fallback: `<workspace>-main`).
 
 1. **Zero-Argument Dropdown Invocation (`/gemini-web`)**:
-   - Immediately present a clean single-select model menu to the user via `ask_question` (`is_multi_select=False`, question: `"选择当前对话要使用的 Gemini 网页版模型（经轻量 flash_lite Subagent 转发，不耗主模型轮询配额）："`):
+   - Immediately present a clean single-select model menu to the user via `ask_question` (`is_multi_select=False`, question: `"{picker_q}"`):
 {joined_opts}
    - After the user picks an option, call `agx_mcp_model(session_key=<host_session_key>, ...)` (from MCP server `agx-relay_gemini` or `agx`) to persist the choice, and confirm in one short line (including active model, effort, and bound `c_xxx` session if any).
 
@@ -426,14 +434,16 @@ Always determine `host_session_key` from `[Gemini Web Selector Context]` or `<us
    - `reset`: call `agx_mcp_model(session_key=<host_session_key>, reset_context=True)` to start a fresh remote `c_xxx` session.
    - `bind <target>`: call `agx_mcp_model(session_key=<host_session_key>, relay_enabled=True, bind_conversation=<target>)`.
    - `<model> [effort]`: call `agx_mcp_model(session_key=<host_session_key>, relay_enabled=True, model=<model>, effort=<effort>)`.
-   - If the user also included a question/task after the model or command, delegate the turn to `invoke_subagent(TypeName="gemini-web", Model="flash_lite", Role="Gemini Web 转发子代理", Prompt=...)` passing `host_session_key`.
+   - If the user also included a question/task after the model or command, delegate the turn to `invoke_subagent(TypeName="gemini-web", Model="flash_lite", Role="{sub_role}", Prompt=...)` passing `host_session_key`.
 """
 
 
 def _build_one_click_model_skill_md(preset: dict[str, str]) -> str:
     skill_name = f"gemini-web-{preset['slug']}"
-    clean_desc = _sanitize_single_line(preset["short_desc"])
+    clean_desc = _sanitize_single_line(i18n.tr(preset["short_desc"]))
     clean_menu = _sanitize_single_line(preset["menu_label"])
+    confirm_msg = i18n.tr(f"✦ 已切换至 {clean_menu}（轻量 flash_lite Subagent 转发已开启，远端会话上下文自动保持）。")
+    sub_role = i18n.tr("Gemini Web 转发子代理")
     return f"""---
 name: {skill_name}
 description: >-
@@ -445,8 +455,8 @@ description: >-
 1. Read `host_session_key` from `[Gemini Web Selector Context]` or `<user_information>` `Conversation ID`.
 2. Call MCP tool `agx_mcp_model(session_key=<host_session_key>, model="{preset['model_arg']}", effort="{preset['effort']}", relay_enabled=True)` (from server `agx-relay_gemini` or `agx`).
 3. If the user only ran `/{skill_name}` with no trailing prompt, reply in one concise line:
-   `✦ 已切换至 {clean_menu}（轻量 flash_lite Subagent 转发已开启，远端会话上下文自动保持）。`
-4. If the user included a trailing prompt after `/{skill_name}`, immediately delegate that prompt to `invoke_subagent(TypeName="gemini-web", Model="flash_lite", Role="Gemini Web 转发子代理", Prompt=...)` (or `send_message` to existing `subagent_id` if shown in `[Gemini Web Selector Context]`) with `host_session_key`, and present Gemini Web's reply verbatim.
+   `{confirm_msg}`
+4. If the user included a trailing prompt after `/{skill_name}`, immediately delegate that prompt to `invoke_subagent(TypeName="gemini-web", Model="flash_lite", Role="{sub_role}", Prompt=...)` (or `send_message` to existing `subagent_id` if shown in `[Gemini Web Selector Context]`) with `host_session_key`, and present Gemini Web's reply verbatim.
 """
 
 
@@ -455,8 +465,10 @@ def _build_claude_picker_cmd_md(presets: list[dict[str, str]]) -> str:
         f'- `{p["menu_label"]}` -> `model="{p["model_arg"]}", effort="{p["effort"]}", relay_enabled=True`'
         for p in presets
     )
+    cmd_desc = json.dumps(_sanitize_single_line(i18n.tr("Gemini Web 模型选择器（经轻量 Haiku Subagent 省配额转发）")), ensure_ascii=False)
+    off_lbl = i18n.tr("关闭 Gemini Web 转发（切回宿主模型）")
     return f"""---
-description: "Gemini Web 模型选择器（经轻量 Haiku Subagent 省配额转发）"
+description: {cmd_desc}
 argument-hint: "[off|reset|bind <url>|model]"
 ---
 
@@ -467,15 +479,16 @@ Determine `host_session_key` from `[Gemini Web Selector Context]` (injected by t
 1. If `$ARGUMENTS` is empty, present a clean single-choice menu (using `AskUserQuestion` if available, otherwise list numbered options and switch on user choice):
 {opt_lines}
 - `Gemini Web · Auto` -> `model="auto", effort="auto", relay_enabled=True`
-- `关闭 Gemini Web 转发（切回宿主模型）` -> `relay_enabled=False`
+- `{off_lbl}` -> `relay_enabled=False`
 2. Call MCP tool `agx_mcp_model(session_key=<host_session_key>, ...)` (from MCP server `agx`) to persist the selected model and `relay_enabled` state.
 3. If `$ARGUMENTS` contains a trailing task/question, delegate that turn to the Haiku subagent `gemini-web` via Claude's Task/Agent subagent tool passing `host_session_key`.
 """
 
 
 def _build_claude_one_click_cmd_md(preset: dict[str, str]) -> str:
-    clean_desc = _sanitize_single_line(preset["short_desc"])
+    clean_desc = _sanitize_single_line(i18n.tr(preset["short_desc"]))
     clean_menu = _sanitize_single_line(preset["menu_label"])
+    confirm_msg = i18n.tr(f"✦ 已切换至 {clean_menu}（轻量 Haiku Subagent 转发已开启）。")
     return (
         "---\n"
         f"description: {json.dumps(clean_desc, ensure_ascii=False)}\n"
@@ -483,40 +496,51 @@ def _build_claude_one_click_cmd_md(preset: dict[str, str]) -> str:
         f"User invoked `/gemini-web-{preset['slug']} $ARGUMENTS`.\n\n"
         "1. Read `host_session_key` from `[Gemini Web Selector Context]` (fallback: `<workspace-folder-name>-claude`).\n"
         f"2. Call MCP tool `agx_mcp_model(session_key=<host_session_key>, model={json.dumps(preset['model_arg'])}, effort={json.dumps(preset['effort'])}, relay_enabled=True)` (from MCP server `agx`).\n"
-        f"3. If `$ARGUMENTS` is empty, confirm in one line: `✦ 已切换至 {clean_menu}（轻量 Haiku Subagent 转发已开启）。`\n"
+        f"3. If `$ARGUMENTS` is empty, confirm in one line: `{confirm_msg}`\n"
         "4. If `$ARGUMENTS` contains a prompt, delegate it to the Haiku subagent `gemini-web` via Claude's Task/Agent subagent tool with `host_session_key`, and present Gemini Web's reply verbatim.\n"
     )
 
 
 def _build_claude_off_cmd_md() -> str:
+    off_desc = json.dumps(_sanitize_single_line(i18n.tr("Gemini Web · 关闭转发 — 恢复宿主模型直接回答")), ensure_ascii=False)
+    off_confirm = i18n.tr("✦ 已关闭 Gemini Web Subagent 转发，后续对话恢复由宿主模型直接回答。")
     return (
         "---\n"
-        'description: "Gemini Web · 关闭转发 — 恢复宿主模型直接回答"\n'
+        f"description: {off_desc}\n"
         "---\n\n"
         "1. Read `host_session_key` from `[Gemini Web Selector Context]` (fallback: `<workspace-folder-name>-claude`).\n"
         "2. Call MCP tool `agx_mcp_model(session_key=<host_session_key>, relay_enabled=False)` (from MCP server `agx`).\n"
-        "3. Confirm in one concise line: `✦ 已关闭 Gemini Web Subagent 转发，后续对话恢复由宿主模型直接回答。`\n"
+        f"3. Confirm in one concise line: `{off_confirm}`\n"
     )
 
 
-_GEMINI_WEB_OFF_SKILL_MD = """---
+def _build_gemini_web_off_skill_md() -> str:
+    off_desc = _sanitize_single_line(
+        i18n.tr("Gemini Web · 关闭转发 — 退出轻量 Subagent 网页转发模式，恢复当前宿主模型直接回答")
+    )
+    off_confirm = i18n.tr("✦ 已关闭 Gemini Web Subagent 转发，后续对话恢复由宿主当前模型直接回答（远端 c_xxx 会话记录已保留，随时可重新开启接续）。")
+    return f"""---
 name: gemini-web-off
 description: >-
-  Gemini Web · 关闭转发 — 退出轻量 Subagent 网页转发模式，恢复当前宿主模型直接回答
+  {off_desc}
 ---
 
 # `/gemini-web-off` — Disable Gemini Web Subagent Relay
 
 1. Read `host_session_key` from `[Gemini Web Selector Context]` or `<user_information>` `Conversation ID`.
 2. Call MCP tool `agx_mcp_model(session_key=<host_session_key>, relay_enabled=False)` (from server `agx-relay_gemini` or `agx`).
-3. Confirm in one concise line: `✦ 已关闭 Gemini Web Subagent 转发，后续对话恢复由宿主当前模型直接回答（远端 c_xxx 会话记录已保留，随时可重新开启接续）。`
+3. Confirm in one concise line: `{off_confirm}`
 """
 
 
-_GEMINI_MCP_COMPAT_SKILL_MD = """---
+def _build_gemini_mcp_compat_skill_md() -> str:
+    compat_desc = _sanitize_single_line(
+        i18n.tr("管理 Gemini Web MCP 会话绑定、查看当前账号实时可选模型（`/gemini-mcp models`）、绑定分享短链（`bind`）或开关轻量 Subagent 转发。")
+    )
+    return f"""---
 name: gemini-mcp
 description: >-
-  管理 Gemini Web MCP 会话绑定、查看当前账号实时可选模型（`/gemini-mcp models`）、绑定分享短链（`bind`）或开关轻量 Subagent 转发。
+  {compat_desc}
 ---
 
 # `/gemini-mcp` — Advanced Session & Model Control (Subagent-Backed)
@@ -664,8 +688,8 @@ def materialize_antigravity_plugin(
         )
 
     (root / "skills" / "gemini-web" / "SKILL.md").write_text(_build_picker_skill_md(presets), encoding="utf-8")
-    (root / "skills" / "gemini-web-off" / "SKILL.md").write_text(_GEMINI_WEB_OFF_SKILL_MD, encoding="utf-8")
-    (root / "skills" / "gemini-mcp" / "SKILL.md").write_text(_GEMINI_MCP_COMPAT_SKILL_MD, encoding="utf-8")
+    (root / "skills" / "gemini-web-off" / "SKILL.md").write_text(_build_gemini_web_off_skill_md(), encoding="utf-8")
+    (root / "skills" / "gemini-mcp" / "SKILL.md").write_text(_build_gemini_mcp_compat_skill_md(), encoding="utf-8")
     for p in presets:
         s_dir = root / "skills" / f"gemini-web-{p['slug']}"
         s_dir.mkdir(parents=True, exist_ok=True)
@@ -678,7 +702,7 @@ def install_antigravity_plugin(plugin_dir: Path, *, state: dict[str, Any] | None
     """调用 `agy plugin validate --strict` 与 `agy plugin install` 安装插件（自动验证 `flash_lite` 支持）。"""
     agy_bin = mb._resolve_real_binary("agy")
     if not agy_bin:
-        return False, "未在 PATH 中检测到 `agy` CLI；插件包已生成至 " + str(plugin_dir)
+        return False, i18n.tr(f"未在 PATH 中检测到 `agy` CLI；插件包已生成至 {plugin_dir}")
 
     val_proc = subprocess.run(
         [agy_bin, "plugin", "validate", "--strict", str(plugin_dir)],
@@ -701,7 +725,7 @@ def install_antigravity_plugin(plugin_dir: Path, *, state: dict[str, Any] | None
             )
         if val_proc.returncode != 0:
             detail = f"{val_proc.stdout or ''}\n{val_proc.stderr or ''}".strip()
-            return False, f"插件严格校验未通过: {detail}"
+            return False, i18n.tr(f"插件严格校验未通过: {detail}")
 
     subprocess.run(
         [agy_bin, "plugin", "uninstall", PLUGIN_NAME],
@@ -719,7 +743,7 @@ def install_antigravity_plugin(plugin_dir: Path, *, state: dict[str, Any] | None
     )
     if ins_proc.returncode != 0:
         detail = (ins_proc.stderr or ins_proc.stdout or "").strip()
-        return False, f"`agy plugin install` 失败: {detail}"
+        return False, i18n.tr(f"`agy plugin install` 失败: {detail}")
 
     subprocess.run(
         [agy_bin, "plugin", "enable", PLUGIN_NAME],
@@ -730,13 +754,13 @@ def install_antigravity_plugin(plugin_dir: Path, *, state: dict[str, Any] | None
     )
     presets = build_account_relay_presets(state)
     slash_list = ", ".join([f"`/gemini-web-{p['slug']}`" for p in presets] + ["`/gemini-web`", "`/gemini-web-off`"])
-    return True, f"已安装并启用 Antigravity 插件 `{PLUGIN_NAME}`（下拉直选: {slash_list} · 底层走轻量 Subagent 转发）"
+    return True, i18n.tr(f"已安装并启用 Antigravity 插件 `{PLUGIN_NAME}`（下拉直选: {slash_list} · 底层走轻量 Subagent 转发）")
 
 
 def uninstall_antigravity_plugin() -> tuple[bool, str]:
     agy_bin = mb._resolve_real_binary("agy")
     if not agy_bin:
-        return False, "未在 PATH 中检测到 `agy` CLI。"
+        return False, i18n.tr("未在 PATH 中检测到 `agy` CLI。")
     proc = subprocess.run(
         [agy_bin, "plugin", "uninstall", PLUGIN_NAME],
         capture_output=True,
@@ -745,8 +769,8 @@ def uninstall_antigravity_plugin() -> tuple[bool, str]:
         check=False,
     )
     if proc.returncode == 0:
-        return True, f"已从 Antigravity 卸载插件 `{PLUGIN_NAME}`。"
-    return False, (proc.stderr or proc.stdout or "插件未安装").strip()
+        return True, i18n.tr(f"已从 Antigravity 卸载插件 `{PLUGIN_NAME}`。")
+    return False, (proc.stderr or proc.stdout or i18n.tr("插件未安装")).strip()
 
 
 def _cleanup_legacy_claude_files(agents_dir: Path, cmds_dir: Path) -> None:
@@ -978,13 +1002,13 @@ def _cmd_mcp_agent(args: argparse.Namespace) -> int:
 
         print("")
         print(pal.header("使用方式（下拉直选当前账号网页模型 + 轻量 Subagent 极省配额转发）"))
-        print("  1. 在聊天框输入 `/gemini-web` 直接从下拉列表中点选（零参数回车即切换）：")
-        print("     • `/gemini-web`              弹出交互单选菜单，上下键点选网页版模型或关闭转发")
+        print(i18n.tr("  1. 在聊天框输入 `/gemini-web` 直接从下拉列表中点选（零参数回车即切换）："))
+        print(i18n.tr("     • `/gemini-web`              弹出交互单选菜单，上下键点选网页版模型或关闭转发"))
         for p in presets:
             cmd_col = f"`/gemini-web-{p['slug']}`"
-            print(f"     • {cmd_col:26s} 一键切换为 {p['menu_label']} (flash_lite Subagent 转发)")
-        print("     • `/gemini-web-off`          关闭 Subagent 转发，恢复宿主原有模型直接回答")
-        print("  2. 或在 `/agents` 选择器中直接选 `gemini-web`（支持会话中途随时切模型，远端上下文不断连）")
+            print(i18n.tr(f"     • {cmd_col:26s} 一键切换为 {p['menu_label']} (flash_lite Subagent 转发)"))
+        print(i18n.tr("     • `/gemini-web-off`          关闭 Subagent 转发，恢复宿主原有模型直接回答"))
+        print(i18n.tr("  2. 或在 `/agents` 选择器中直接选 `gemini-web`（支持会话中途随时切模型，远端上下文不断连）"))
         return 0 if ok_any else 1
 
     if action == "uninstall":
@@ -1010,12 +1034,12 @@ def _cmd_mcp_agent(args: argparse.Namespace) -> int:
             st_badge = pal.warn("已安装但已禁用 (运行 `agy plugin enable agx-relay` 启用)")
         else:
             st_badge = pal.ok("已安装并启用")
-        print(f"Antigravity 插件 (`{PLUGIN_NAME}`): {st_badge} (本地模板: {p_dir})")
+        print(i18n.tr(f"Antigravity 插件 (`{PLUGIN_NAME}`): {st_badge} (本地模板: {p_dir})"))
     else:
-        print(f"Antigravity CLI: {pal.meta('未检测到')}")
+        print(i18n.tr(f"Antigravity CLI: {pal.meta('未检测到')}"))
     c_agent = Path.home() / ".claude" / "agents" / "gemini-web.md"
-    print(f"Claude Code Subagent (`gemini-web`): {pal.ok('已安装') if c_agent.is_file() else pal.warn('未安装')} ({c_agent})")
-    print(f"当前账号动态生成下拉项: {', '.join('/gemini-web-' + p['slug'] for p in presets)}")
+    print(i18n.tr(f"Claude Code Subagent (`gemini-web`): {pal.ok('已安装') if c_agent.is_file() else pal.warn('未安装')} ({c_agent})"))
+    print(i18n.tr(f"当前账号动态生成下拉项: {', '.join('/gemini-web-' + p['slug'] for p in presets)}"))
     return 0
 
 

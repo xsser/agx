@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import i18n
+
 # 严格限定的 Google / Gemini 会话白名单 Cookie 键名（绝不读取任何无关 Cookie）
 GOOGLE_COOKIE_WHITELIST: tuple[str, ...] = (
     "__Secure-1PSID",
@@ -173,8 +175,10 @@ def _get_macos_keychain_secret(service: str, account: str) -> str:
             break
     err = (proc.stderr if proc is not None else "" or "").strip()
     raise RuntimeError(
-        f"未能从 macOS 钥匙串读取 `{service}` ({err or '用户取消或未安装该浏览器'})。"
-        "若拒绝了钥匙串弹窗，可重新运行并在系统弹窗中点击“始终允许”，或改用 `agx login --clipboard` 复制 cURL。"
+        i18n.tr(
+            f"未能从 macOS 钥匙串读取 `{service}` ({err or i18n.tr('用户取消或未安装该浏览器')})。"
+            "若拒绝了钥匙串弹窗，可重新运行并在系统弹窗中点击“始终允许”，或改用 `agx login --clipboard` 复制 cURL。"
+        )
     )
 
 
@@ -183,7 +187,7 @@ def _derive_browser_keys(browser: str) -> dict[str, bytes]:
     b_key = browser.lower().strip()
     if sys.platform == "darwin":
         if b_key not in MACOS_BROWSERS:
-            raise ValueError(f"不支持的浏览器标识: {browser}（可选: {', '.join(MACOS_BROWSERS)}）")
+            raise ValueError(i18n.tr(f"不支持的浏览器标识: {browser}（可选: {', '.join(MACOS_BROWSERS)}）"))
         _, service, account = MACOS_BROWSERS[b_key]
         pw = _get_macos_keychain_secret(service, account)
         k10 = hashlib.pbkdf2_hmac("sha1", pw.encode("utf-8"), b"saltysalt", 1003, dklen=16)
@@ -191,7 +195,7 @@ def _derive_browser_keys(browser: str) -> dict[str, bytes]:
 
     if sys.platform == "linux":
         if b_key not in LINUX_BROWSERS:
-            raise ValueError(f"不支持的浏览器标识: {browser}（可选: {', '.join(LINUX_BROWSERS)}）")
+            raise ValueError(i18n.tr(f"不支持的浏览器标识: {browser}（可选: {', '.join(LINUX_BROWSERS)}）"))
         _, app_name = LINUX_BROWSERS[b_key]
         k10 = hashlib.pbkdf2_hmac("sha1", b"peanuts", b"saltysalt", 1, dklen=16)
         keys = {"v10": k10}
@@ -211,7 +215,7 @@ def _derive_browser_keys(browser: str) -> dict[str, bytes]:
             pass
         return keys
 
-    raise RuntimeError("自动扫描浏览器 Cookie 仅支持 macOS 与 Linux（Windows 因 Chrome v20 App-Bound 保护请用 Copy as cURL）。")
+    raise RuntimeError(i18n.tr("自动扫描浏览器 Cookie 仅支持 macOS 与 Linux（Windows 因 Chrome v20 App-Bound 保护请用 Copy as cURL）。"))
 
 
 def _browser_user_data_dir(browser: str) -> Path:
@@ -221,7 +225,7 @@ def _browser_user_data_dir(browser: str) -> Path:
     elif sys.platform == "linux":
         raw_dir = LINUX_BROWSERS[b_key][0]
     else:
-        raise RuntimeError("当前操作系统不支持浏览器数据库扫描。")
+        raise RuntimeError(i18n.tr("当前操作系统不支持浏览器数据库扫描。"))
     expanded = Path(raw_dir).expanduser()
     if expanded.is_dir() or not raw_dir.startswith("~/"):
         return expanded
@@ -459,9 +463,9 @@ def scan_chrome_google_sessions(
             break
 
     if not saw_any_db:
-        raise RuntimeError(f"未在本机找到 {browser} 浏览器的 Cookies 数据库。")
+        raise RuntimeError(i18n.tr(f"未在本机找到 {browser} 浏览器的 Cookies 数据库。"))
     if want and not matched_any_profile:
-        raise ValueError(f"未找到匹配的浏览器 Profile: {profile!r}")
+        raise ValueError(i18n.tr(f"未找到匹配的浏览器 Profile: {profile!r}"))
 
     results.sort(key=lambda r: (r["has_ts"], r["key_count"], r["latest_access_utc"]), reverse=True)
     return results
@@ -491,8 +495,8 @@ def bootstrap_chrome_login(
 
     pal = palette or ga.AnsiPalette("auto")
     if not quiet:
-        b_label = "本地 Chromium 系" if eff_browser == "auto" else eff_browser
-        print(pal.meta(f"正在自动扫描{b_label}浏览器的 Google 登录态 (仅读取 .google.com 会话键)..."), flush=True)
+        b_label = i18n.tr("本地 Chromium 系") if eff_browser == "auto" else eff_browser
+        print(pal.meta(i18n.tr(f"正在自动扫描{b_label}浏览器的 Google 登录态 (仅读取 .google.com 会话键)...")), flush=True)
     sessions = scan_chrome_google_sessions(browser=eff_browser, profile=eff_profile)
     if not sessions:
         return False, "", {}
@@ -502,7 +506,9 @@ def bootstrap_chrome_login(
             acct = f" · {ga.mask_secret(cand['user_name'], False)}" if cand["user_name"] else ""
             print(
                 pal.meta(
-                    f"检测到本地会话: {cand['browser']}/{cand['profile_id']} ({cand['display_name']}{acct}, {cand['key_count']} 键)，正在自动连接..."
+                    i18n.tr(
+                        f"检测到本地会话: {cand['browser']}/{cand['profile_id']} ({cand['display_name']}{acct}, {cand['key_count']} 键)，正在自动连接..."
+                    )
                 ),
                 flush=True,
             )
@@ -527,7 +533,7 @@ def bootstrap_chrome_login(
                     ga.save_state(disk)
                     state["cookie_source"] = disk["cookie_source"]
             if not quiet:
-                print(pal.ok(f"已自动连接本地 {cand['browser']} ({cand['profile_id']}) 并开启过期自动无感续期。"), flush=True)
+                print(pal.ok(i18n.tr(f"已自动连接本地 {cand['browser']} ({cand['profile_id']}) 并开启过期自动无感续期。")), flush=True)
             return True, cand["cookie_str"], state
     return False, "", {}
 

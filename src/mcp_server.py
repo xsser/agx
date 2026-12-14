@@ -15,8 +15,12 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: POSIX-only module
+    import agx_fcntl_win as fcntl  # type: ignore[no-redef]
 import hashlib
 import json
 import os
@@ -32,6 +36,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import agx_cli as ga
+import i18n
 import interactive_support as isup
 
 SERVER_NAME = "agx-mcp"
@@ -212,7 +217,7 @@ def _sync_relay_from_completed_task(task: dict[str, Any]) -> None:
 def _validate_task_id(task_id: str) -> str:
     tid = str(task_id or "").strip()
     if not TASK_ID_RE.fullmatch(tid):
-        raise ValueError("无效的 task_id（仅允许 8-64 位小写字母、数字、下划线或连字符）。")
+        raise ValueError(i18n.tr("无效的 task_id（仅允许 8-64 位小写字母、数字、下划线或连字符）。"))
     return tid
 
 
@@ -274,10 +279,92 @@ def _write_task_unlocked(task_id: str, data: dict[str, Any]) -> None:
     os.replace(tmp, p)
 
 
-def _is_expected_worker_alive(pid: int, task_id: str) -> bool:
-    """校验 PID 存活且命令行确实对应当前 task_id 的 _mcp-worker（防止 OS PID 复用误判/误杀）。"""
+def _get_win32_process_create_time(pid: int) -> int:
+    """读取 Windows 进程 64 位创建时间（FILETIME 100ns 整数）；非 Windows 或无权限/不存在返回 0。"""
+    if sys.platform != "win32" or not isinstance(pid, int) or pid <= 1:
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+        kernel32 = ctypes.windll.kernel32
+        open_proc = kernel32.OpenProcess
+        open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        open_proc.restype = wintypes.HANDLE
+        get_times = kernel32.GetProcessTimes
+        get_times.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+        ]
+        get_times.restype = wintypes.BOOL
+        close_h = kernel32.CloseHandle
+        close_h.argtypes = [wintypes.HANDLE]
+        close_h.restype = wintypes.BOOL
+
+        handle = open_proc(0x1000, False, int(pid))
+        if not handle:
+            return 0
+        try:
+            ft_create = _FILETIME()
+            ft_exit = _FILETIME()
+            ft_kernel = _FILETIME()
+            ft_user = _FILETIME()
+            if not get_times(
+                handle,
+                ctypes.byref(ft_create),
+                ctypes.byref(ft_exit),
+                ctypes.byref(ft_kernel),
+                ctypes.byref(ft_user),
+            ):
+                return 0
+            return (int(ft_create.dwHighDateTime) << 32) | int(ft_create.dwLowDateTime)
+        finally:
+            close_h(handle)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _is_expected_worker_alive(pid: int, task_id: str, expected_create_time: int = 0) -> bool:
+    """校验 PID 存活且对应当前 task_id 的 _mcp-worker（防止 OS PID 复用误判/误杀）。"""
     if not isinstance(pid, int) or pid <= 1:
         return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            open_proc = kernel32.OpenProcess
+            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_proc.restype = wintypes.HANDLE
+            get_exit = kernel32.GetExitCodeProcess
+            get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            get_exit.restype = wintypes.BOOL
+            close_h = kernel32.CloseHandle
+            close_h.argtypes = [wintypes.HANDLE]
+            close_h.restype = wintypes.BOOL
+
+            handle = open_proc(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = wintypes.DWORD(0)
+                if not get_exit(handle, ctypes.byref(exit_code)) or int(exit_code.value) != 259:
+                    return False
+            finally:
+                close_h(handle)
+            if expected_create_time <= 0:
+                return False
+            actual_ct = _get_win32_process_create_time(pid)
+            return actual_ct > 0 and actual_ct == int(expected_create_time)
+        except Exception:  # noqa: BLE001
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -305,9 +392,10 @@ def _reconcile_task_unlocked(task_id: str, task: dict[str, Any]) -> dict[str, An
     if task.get("status") != "running":
         return task
     pid = int(task.get("worker_pid") or 0)
+    w_ct = int(task.get("worker_create_time") or 0)
     started_ts = float(task.get("round_started_ts") or 0.0)
     # 给刚拉起的子进程短暂宽限期（2 秒），避免 spawn 瞬间误判
-    if pid > 1 and _is_expected_worker_alive(pid, task_id):
+    if pid > 1 and _is_expected_worker_alive(pid, task_id, w_ct):
         return task
     if started_ts > 0 and (time.time() - started_ts) < 2.0:
         return task
@@ -320,8 +408,9 @@ def _reconcile_task_unlocked(task_id: str, task: dict[str, Any]) -> dict[str, An
             pass
     task["status"] = "failed"
     task["worker_pid"] = 0
+    task["worker_create_time"] = 0
     task["updated_at"] = _utc_now_iso()
-    err_msg = "后台 Worker 进程已非正常退出。" + (f" 诊断日志: {tail}" if tail else "")
+    err_msg = i18n.tr("后台 Worker 进程已非正常退出。") + (i18n.tr(f" 诊断日志: {tail}") if tail else "")
     errs = list(task.get("errors") or [])
     if err_msg not in errs:
         errs.append(err_msg)
@@ -371,7 +460,11 @@ def _cleanup_expired_tasks() -> None:
             with _task_flock(tid):
                 data = _read_task_unlocked(tid)
                 if data and data.get("status") == "running":
-                    if _is_expected_worker_alive(int(data.get("worker_pid") or 0), tid):
+                    if _is_expected_worker_alive(
+                        int(data.get("worker_pid") or 0),
+                        tid,
+                        int(data.get("worker_create_time") or 0),
+                    ):
                         continue
                 for target in (_task_json_path(tid), _task_log_path(tid), _task_lock_path(tid)):
                     try:
@@ -383,7 +476,7 @@ def _cleanup_expired_tasks() -> None:
 
 
 def _spawn_detached_worker(task_id: str, worker_token: str) -> int:
-    """以 start_new_session=True 脱离当前进程组启动独立后台 Worker，不受父 stdio 进程组退出影响。"""
+    """脱离当前进程组启动独立后台 Worker，不受父 stdio 进程组退出影响。"""
     script_path = ga.get_self_entrypoint_path()
     log_p = _task_log_path(task_id)
     log_fd = os.open(str(log_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -393,6 +486,18 @@ def _spawn_detached_worker(task_id: str, worker_token: str) -> int:
         pass
     env = dict(os.environ)
     env["AGX_HOME"] = str(ga.BASE_DIR)
+    if sys.platform == "win32":
+        with os.fdopen(log_fd, "wb") as log_fh:
+            proc = subprocess.Popen(
+                [sys.executable, str(script_path), "_mcp-worker", task_id, worker_token],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
+                close_fds=True,
+                env=env,
+            )
+            return int(proc.pid)
     try:
         proc = subprocess.Popen(
             [sys.executable, str(script_path), "_mcp-worker", task_id, worker_token],
@@ -433,7 +538,9 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
         conv_id = str(task.get("conversation_id") or "")
         parent_req_id = str(task.get("parent_request_id") or "")
         parent_resp_id = str(task.get("parent_response_id") or "")
-        task["worker_pid"] = os.getpid()
+        cur_pid = os.getpid()
+        task["worker_pid"] = cur_pid
+        task["worker_create_time"] = int(task.get("worker_create_time") or _get_win32_process_create_time(cur_pid))
         task["updated_at"] = _utc_now_iso()
         _write_task_unlocked(tid, task)
 
@@ -443,8 +550,9 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             t = _read_task_unlocked(tid)
             if t and t.get("worker_token") == worker_token:
                 t["status"] = "failed"
-                t["errors"] = ["任务提示词为空。"]
+                t["errors"] = [i18n.tr("任务提示词为空。")]
                 t["worker_pid"] = 0
+                t["worker_create_time"] = 0
                 t["updated_at"] = _utc_now_iso()
                 _write_task_unlocked(tid, t)
         return 1
@@ -489,7 +597,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
     try:
         state, cookie_str = _load_auth_or_auto_refresh(sync_if_missing=True)
         if not state.get("logged_in"):
-            raise RuntimeError("当前未登录 Gemini Agent，请先在终端运行 `agx login` 连接本机 Chrome 或导入 Cookie。")
+            raise RuntimeError(i18n.tr("当前未登录 Gemini Agent，请先在终端运行 `agx login` 连接本机 Chrome 或导入 Cookie。"))
 
         # 若指定了目标会话/URL/分享链接且尚无父坐标，先解析一次
         raw_conv_target = str(req_cfg.get("conversation_target") or "").strip()
@@ -540,13 +648,24 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             else:
                 err_list.append(_redact_diagnostic(str(e)))
         if result.get("timed_out"):
-            err_list.append(f"流式请求达到 {int(req_cfg.get('timeout') or ga._get_effective_stream_timeout())}s 超时限制。")
+            err_list.append(i18n.tr(f"流式请求达到 {int(req_cfg.get('timeout') or ga._get_effective_stream_timeout())}s 超时限制。"))
         if not ok and not cancelled and not err_list:
-            err_list.append(_redact_diagnostic(str(result.get("stderr_text") or result.get("raw_preview") or "未知错误")[:300]))
+            err_list.append(_redact_diagnostic(str(result.get("stderr_text") or result.get("raw_preview") or i18n.tr("未知错误"))[:300]))
 
         raw_ans = str(summary.get("text") or "")
         disp_ans = str(summary.get("display_text") if summary.get("display_text") is not None else raw_ans)
         code_blocks = ga.extract_code_blocks(raw_ans)
+        rendered_svgs_meta: list[dict[str, Any]] = []
+        if "<svg" in raw_ans.lower() or "image/svg+xml" in raw_ans.lower():
+            try:
+                import svg_render as _sr
+
+                rendered_svgs_meta = [
+                    {k: v for k, v in it.items() if k != "png_base64"}
+                    for it in _sr.render_svgs_for_return(raw_ans)
+                ]
+            except Exception:  # noqa: BLE001
+                rendered_svgs_meta = []
 
         with _task_flock(tid):
             cur = _read_task_unlocked(tid)
@@ -560,6 +679,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 cur["parent_response_id"] = str(summary["responseId"])
             cur["status"] = final_status
             cur["worker_pid"] = 0
+            cur["worker_create_time"] = 0
             cur["model_actual"] = str(summary.get("modelAttributionName") or (result.get("meta") or {}).get("model_display") or "")
             cur["elapsed"] = round(float(result.get("elapsed") or 0.0), 2)
             cur["telemetry"] = result.get("telemetry") or summary.get("telemetry") or {}
@@ -568,6 +688,8 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             cur["thoughts"] = list(summary.get("thoughts") or live_thoughts)
             cur["status_updates"] = list(summary.get("status_updates") or live_statuses)
             cur["code_blocks"] = code_blocks
+            if rendered_svgs_meta:
+                cur["rendered_svgs"] = rendered_svgs_meta
             cur["interactive_prompts"] = prompts
             cur["errors"] = err_list
             cur["updated_at"] = _utc_now_iso()
@@ -592,6 +714,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             if cur and cur.get("worker_token") == worker_token:
                 cur["status"] = "cancelled" if cancel_event.is_set() else "failed"
                 cur["worker_pid"] = 0
+                cur["worker_create_time"] = 0
                 cur["errors"] = [err_detail]
                 cur["updated_at"] = _utc_now_iso()
                 _write_task_unlocked(tid, cur)
@@ -620,7 +743,7 @@ def _wait_task_briefly(task_id: str, wait_seconds: float) -> dict[str, Any]:
         with _task_flock(task_id):
             t = _read_task_unlocked(task_id)
             if t is None:
-                raise ValueError(f"未找到任务: {task_id}")
+                raise ValueError(i18n.tr(f"未找到任务: {task_id}"))
             t = _reconcile_task_unlocked(task_id, t)
         if t.get("status") != "running":
             _sync_relay_from_completed_task(t)
@@ -636,7 +759,8 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
     disp = str(task.get("display_text") or task.get("text") or "")
     truncated = False
     if max_text_chars > 0 and len(disp) > max_text_chars:
-        disp = disp[:max_text_chars] + f"\n... (共 {len(disp)} 字符，已截断；可用 agx_conversation_read 或调大 max_text_chars 查看)"
+        trunc_note = i18n.tr(f"... (共 {len(disp)} 字符，已截断；可用 agx_conversation_read 或调大 max_text_chars 查看)")
+        disp = disp[:max_text_chars] + "\n" + trunc_note
         truncated = True
     view: dict[str, Any] = {
         "task_id": task.get("task_id"),
@@ -654,7 +778,7 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         view["live_thoughts"] = list(task.get("live_thoughts") or [])[-6:]
         view["live_statuses"] = list(task.get("live_statuses") or [])[-6:]
         view["live_text_preview"] = str(task.get("live_text_preview") or "")[-600:]
-        view["next_action"] = "任务仍在云端运行，请稍后再次调用 agx_task_status 轮询。"
+        view["next_action"] = i18n.tr("任务仍在云端运行，请稍后再次调用 agx_task_status 轮询。")
     else:
         view["display_text"] = disp
         view["text_truncated"] = truncated
@@ -664,12 +788,12 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         view["interactive_prompts"] = list(task.get("interactive_prompts") or [])
         view["errors"] = list(task.get("errors") or [])
         if status == "needs_approval":
-            view["next_action"] = (
+            view["next_action"] = i18n.tr(
                 "云端沙盒弹出了 154 操作确认卡片。请先向终端用户完整展示 interactive_prompts 中的警告与命令详情，"
                 "获得用户明确指示后再调用 agx_task_reply(task_id=..., action_choice=..., user_confirmed=true)。"
             )
         elif status == "needs_input":
-            view["next_action"] = (
+            view["next_action"] = i18n.tr(
                 "服务端弹出了 151 选择题问卷。请调用 agx_task_reply(task_id=..., questionnaire_answers=[...]) 提交答案继续。"
             )
     return view
@@ -733,7 +857,7 @@ def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
         "defaults": defaults,
         "available_models": models,
         "sync_error": sync_error,
-        "remediation": "" if state.get("logged_in") else "请在终端运行 `agx login` 导入并同步最新浏览器 Cookie。",
+        "remediation": "" if state.get("logged_in") else i18n.tr("请在终端运行 `agx login` 导入并同步最新浏览器 Cookie。"),
     }
 
 
@@ -765,7 +889,7 @@ def _load_auth_or_auto_refresh(*, sync_if_missing: bool = False) -> tuple[dict[s
 def _tool_conversations_list(args: dict[str, Any]) -> dict[str, Any]:
     state, cookie_str = _load_auth_or_auto_refresh()
     if not state.get("logged_in"):
-        raise RuntimeError("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。")
+        raise RuntimeError(i18n.tr("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。"))
     limit = max(1, min(int(args.get("limit", 25) or 25), 50))
     include_all = bool(args.get("include_all", True))
     page_token = str(args.get("page_token") or "").strip() or None
@@ -779,7 +903,7 @@ def _tool_conversations_list(args: dict[str, Any]) -> dict[str, Any]:
         page_token=page_token,
     )
     if res.get("auth_expired") and not res.get("conversations"):
-        raise RuntimeError("当前登录 Cookie 已过期失效，请在宿主机终端运行一次 `agx login` 连接本机 Chrome。")
+        raise RuntimeError(i18n.tr("当前登录 Cookie 已过期失效，请在宿主机终端运行一次 `agx login` 连接本机 Chrome。"))
     convs = list(res.get("conversations") or [])
     if query:
         convs = [c for c in convs if query in str(c.get("title") or "").lower() or query in str(c.get("id") or "").lower()]
@@ -795,10 +919,10 @@ def _tool_conversations_list(args: dict[str, Any]) -> dict[str, Any]:
 def _tool_conversation_read(args: dict[str, Any]) -> dict[str, Any]:
     target = str(args.get("conversation") or "").strip()
     if not target:
-        raise ValueError("缺少必填参数 `conversation`（支持 c_xxx、网页 URL 或 share.gemini.google 分享短链）。")
+        raise ValueError(i18n.tr("缺少必填参数 `conversation`（支持 c_xxx、网页 URL 或 share.gemini.google 分享短链）。"))
     state, cookie_str = _load_auth_or_auto_refresh()
     if not state.get("logged_in"):
-        raise RuntimeError("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。")
+        raise RuntimeError(i18n.tr("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。"))
     limit = max(1, min(int(args.get("limit", 8) or 8), 20))
     max_chars = max(200, min(int(args.get("max_chars_per_turn", 4000) or 4000), 30000))
     include_thoughts = bool(args.get("include_thoughts", False))
@@ -836,12 +960,12 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     _cleanup_expired_tasks()
     prompt = str(args.get("prompt") or "").strip()
     if not prompt:
-        raise ValueError("缺少必填参数 `prompt`。")
+        raise ValueError(i18n.tr("缺少必填参数 `prompt`。"))
 
     # 校验模型/effort/通道/子模式参数，早失败不建脏任务
     state, _ = _load_auth_or_auto_refresh()
     if not state.get("logged_in"):
-        raise RuntimeError("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。")
+        raise RuntimeError(i18n.tr("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。"))
 
     model_arg = str(args.get("model") or "").strip() or None
     effort_arg = str(args.get("effort") or "").strip() or None
@@ -852,7 +976,7 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     if effort_arg is not None:
         ga.resolve_effort_spec(effort_arg)
     if transport_arg is not None and transport_arg not in ("http", "webchannel"):
-        raise ValueError("`transport` 仅支持 'http' 或 'webchannel'。")
+        raise ValueError(i18n.tr("`transport` 仅支持 'http' 或 'webchannel'。"))
 
     def_to = ga._get_effective_stream_timeout()
     timeout_s = max(MIN_TIMEOUT_SECONDS, min(int(args.get("timeout", def_to) or def_to), MAX_TIMEOUT_SECONDS))
@@ -870,6 +994,7 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
         "updated_at": now_iso,
         "round_started_ts": time.time(),
         "worker_pid": 0,
+        "worker_create_time": 0,
         "worker_token": worker_token,
         "conversation_id": conv_target if isup.CONV_ID_RE.match(conv_target) else "",
         "parent_request_id": str(args.get("parent_request_id") or "").strip(),
@@ -894,6 +1019,7 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
         _write_task_unlocked(task_id, task_doc)
         pid = _spawn_detached_worker(task_id, worker_token)
         task_doc["worker_pid"] = pid
+        task_doc["worker_create_time"] = _get_win32_process_create_time(pid)
         _write_task_unlocked(task_id, task_doc)
 
     if wait_s > 0:
@@ -938,11 +1064,11 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
     with _task_flock(tid):
         task = _read_task_unlocked(tid)
         if task is None:
-            raise ValueError(f"未找到任务: {tid}")
+            raise ValueError(i18n.tr(f"未找到任务: {tid}"))
         task = _reconcile_task_unlocked(tid, task)
         cur_status = str(task.get("status") or "")
         if cur_status == "running":
-            raise RuntimeError(f"任务 {tid} 仍在运行中，请等待完成或先调用 agx_task_cancel。")
+            raise RuntimeError(i18n.tr(f"任务 {tid} 仍在运行中，请等待完成或先调用 agx_task_cancel。"))
 
         prompts = list(task.get("interactive_prompts") or [])
         reply_text = ""
@@ -952,12 +1078,14 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
             action_card = next((p for p in prompts if p.get("kind") == "action_card"), None)
             if not bool(args.get("user_confirmed", False)):
                 raise PermissionError(
-                    "安全门禁拦截：当前任务处于 `needs_approval`（154 操作确认卡片）。"
-                    "必须先向终端用户展示风险提示与完整命令详情并取得明确确认，然后携带 `user_confirmed: true` 与 `action_choice` 提交。"
+                    i18n.tr(
+                        "安全门禁拦截：当前任务处于 `needs_approval`（154 操作确认卡片）。"
+                        "必须先向终端用户展示风险提示与完整命令详情并取得明确确认，然后携带 `user_confirmed: true` 与 `action_choice` 提交。"
+                    )
                 )
             choice = str(args.get("action_choice") or args.get("prompt") or "").strip()
             if not choice:
-                raise ValueError("请提供 `action_choice`（例如卡片中的 '允许' 或 '不允许'）。")
+                raise ValueError(i18n.tr("请提供 `action_choice`（例如卡片中的 '允许' 或 '不允许'）。"))
             if action_card:
                 valid_vals = {
                     str(o.get("value") or "").strip()
@@ -967,20 +1095,20 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
                     for o in (action_card.get("options") or [])
                 }
                 if valid_vals and choice not in valid_vals:
-                    raise ValueError(f"`action_choice` 必须是卡片提供的按钮之一: {sorted(valid_vals)}")
+                    raise ValueError(i18n.tr(f"`action_choice` 必须是卡片提供的按钮之一: {sorted(valid_vals)}"))
             reply_text = choice
 
         # 分支 2：151 多题选择问卷结构化作答
         elif args.get("questionnaire_answers") is not None:
             q_answers = args.get("questionnaire_answers")
             if not isinstance(q_answers, list) or not q_answers:
-                raise ValueError("`questionnaire_answers` 必须是非空字符串数组。")
+                raise ValueError(i18n.tr("`questionnaire_answers` 必须是非空字符串数组。"))
             q_card = next((p for p in prompts if p.get("kind") == "questionnaire"), None)
             if not q_card:
-                raise ValueError("当前任务末轮没有待回答的 151 选择题问卷。")
+                raise ValueError(i18n.tr("当前任务末轮没有待回答的 151 选择题问卷。"))
             qs = q_card.get("questions") or []
             if len(q_answers) != len(qs):
-                raise ValueError(f"题目数量不匹配：需要 {len(qs)} 个答案，实际收到 {len(q_answers)} 个。")
+                raise ValueError(i18n.tr(f"题目数量不匹配：需要 {len(qs)} 个答案，实际收到 {len(q_answers)} 个。"))
             st_loc, _ = _load_auth_or_auto_refresh()
             reply_text = isup.format_questionnaire_answer(
                 qs,
@@ -993,10 +1121,10 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
             idx = int(args["elicitation_index"])
             el_card = next((p for p in prompts if p.get("kind") == "elicitations"), None)
             if not el_card:
-                raise ValueError("当前任务末轮没有推荐追问选项。")
+                raise ValueError(i18n.tr("当前任务末轮没有推荐追问选项。"))
             opts = el_card.get("options") or []
             if not (1 <= idx <= len(opts)):
-                raise ValueError(f"`elicitation_index` 超出范围（可选 1-{len(opts)}）。")
+                raise ValueError(i18n.tr(f"`elicitation_index` 超出范围（可选 1-{len(opts)}）。"))
             reply_text = str(opts[idx - 1]["value"])
 
         # 分支 4：常规续聊追问
@@ -1004,7 +1132,7 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
             reply_text = str(args.get("prompt") or "").strip()
 
         if not reply_text:
-            raise ValueError("缺少回复内容：请提供 `prompt`、`questionnaire_answers`、`action_choice` 或 `elicitation_index`。")
+            raise ValueError(i18n.tr("缺少回复内容：请提供 `prompt`、`questionnaire_answers`、`action_choice` 或 `elicitation_index`。"))
 
         prev_req = dict(task.get("pending_request") or {})
         def_rep_to = ga._get_effective_stream_timeout()
@@ -1035,6 +1163,7 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
         _write_task_unlocked(tid, task)
         pid = _spawn_detached_worker(tid, worker_token)
         task["worker_pid"] = pid
+        task["worker_create_time"] = _get_win32_process_create_time(pid)
         _write_task_unlocked(tid, task)
 
     if wait_s > 0:
@@ -1159,7 +1288,7 @@ def _validate_mcp_feature_arg(raw_val: Any, state: dict[str, Any]) -> str | None
         return ga._normalize_feature_mode_key("auto", state)
     norm = ga._normalize_feature_mode_key(s, state)
     if norm not in ga.FEATURE_MODE_MAP:
-        raise ValueError(f"`feature_mode` 仅支持: auto, {', '.join(ga.FEATURE_MODE_MAP.keys())}。")
+        raise ValueError(i18n.tr(f"`feature_mode` 仅支持: auto, {', '.join(ga.FEATURE_MODE_MAP.keys())}。"))
     return norm
 
 
@@ -1175,7 +1304,7 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
     resolved_bind: dict[str, Any] | None = None
     if bind_conv:
         if not state.get("logged_in"):
-            raise RuntimeError("当前未登录 Gemini Agent，请先在终端运行 `agx login`。")
+            raise RuntimeError(i18n.tr("当前未登录 Gemini Agent，请先在终端运行 `agx login`。"))
         resolved_bind = isup.resolve_conversation_target(bind_conv, state, cookie_str, load_turns=True, history_limit=2)
 
     if bool(args.get("update_global", False)) and (m_val or e_val or f_val):
@@ -1294,11 +1423,11 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
     _cleanup_expired_tasks()
     user_prompt = str(args.get("prompt") or "").strip()
     if not user_prompt:
-        raise ValueError("缺少必填参数 `prompt`。")
+        raise ValueError(i18n.tr("缺少必填参数 `prompt`。"))
 
     state, cookie_str = _load_auth_or_auto_refresh()
     if not state.get("logged_in"):
-        raise RuntimeError("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。")
+        raise RuntimeError(i18n.tr("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。"))
 
     raw_sk = str(args.get("session_key") or "default").strip()
     m_override, e_override = _parse_mcp_model_and_effort(args.get("model"), args.get("effort"), state)
@@ -1330,13 +1459,17 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
                     p_status = str(prev_t.get("status") or "")
                     if p_status == "running":
                         raise RuntimeError(
-                            f"当前会话上一轮任务 ({prev_tid}) 仍在云端运行中；请调用 agx_task_status(task_id='{prev_tid}', wait_seconds=25) 等待结果，或调用 agx_task_cancel 终止后再发新消息。"
+                            i18n.tr(
+                                f"当前会话上一轮任务 ({prev_tid}) 仍在云端运行中；请调用 agx_task_status(task_id='{prev_tid}', wait_seconds=25) 等待结果，或调用 agx_task_cancel 终止后再发新消息。"
+                            )
                         )
                     if p_status in ("needs_approval", "needs_input"):
                         _apply_task_to_relay_unlocked(rel, prev_t)
                         _write_relay_unlocked(sk, rel)
                         raise RuntimeError(
-                            f"当前会话挂起在交互卡片状态 ({p_status}, task_id='{prev_tid}')；请先向用户展示卡片并调用 agx_task_reply(task_id='{prev_tid}', ...) 提交回复。"
+                            i18n.tr(
+                                f"当前会话挂起在交互卡片状态 ({p_status}, task_id='{prev_tid}')；请先向用户展示卡片并调用 agx_task_reply(task_id='{prev_tid}', ...) 提交回复。"
+                            )
                         )
                     # 原地幂等合并上一轮已完成任务的最新远端坐标，消除 Worker 释放 _task_flock 到获取 _relay_flock 间的跨进程竞态窗口
                     _apply_task_to_relay_unlocked(rel, prev_t)
@@ -1415,6 +1548,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
             "updated_at": now_iso,
             "round_started_ts": time.time(),
             "worker_pid": 0,
+            "worker_create_time": 0,
             "worker_token": worker_token,
             "relay_session_key": sk,
             "relay_generation": ctx_gen,
@@ -1441,6 +1575,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
             _write_task_unlocked(task_id, task_doc)
             pid = _spawn_detached_worker(task_id, worker_token)
             task_doc["worker_pid"] = pid
+            task_doc["worker_create_time"] = _get_win32_process_create_time(pid)
             _write_task_unlocked(task_id, task_doc)
 
         rel["last_task_id"] = task_id
@@ -1463,13 +1598,17 @@ def _tool_task_cancel(args: dict[str, Any]) -> dict[str, Any]:
     with _task_flock(tid):
         task = _read_task_unlocked(tid)
         if task is None:
-            raise ValueError(f"未找到任务: {tid}")
+            raise ValueError(i18n.tr(f"未找到任务: {tid}"))
         pid = int(task.get("worker_pid") or 0)
-        if pid > 1 and _is_expected_worker_alive(pid, tid):
+        w_ct = int(task.get("worker_create_time") or 0)
+        if pid > 1 and _is_expected_worker_alive(pid, tid, w_ct):
             try:
-                pgid = os.getpgid(pid)
-                if pgid == pid and pgid != os.getpgrp():
-                    os.killpg(pgid, signal.SIGTERM)
+                if hasattr(os, "getpgid"):
+                    pgid = os.getpgid(pid)
+                    if pgid == pid and pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGTERM)
+                    else:
+                        os.kill(pid, signal.SIGTERM)
                 else:
                     os.kill(pid, signal.SIGTERM)
                 killed = True
@@ -1477,6 +1616,7 @@ def _tool_task_cancel(args: dict[str, Any]) -> dict[str, Any]:
                 pass
         task["status"] = "cancelled"
         task["worker_pid"] = 0
+        task["worker_create_time"] = 0
         task["worker_token"] = uuid.uuid4().hex  # 使旧 Worker 后续写回失效
         task["updated_at"] = _utc_now_iso()
         _write_task_unlocked(tid, task)
@@ -1646,12 +1786,32 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+MCP_TOOLS = TOOL_DEFINITIONS
+
 READONLY_TOOL_NAMES: frozenset[str] = frozenset({
     "agx_auth_status",
     "agx_conversations_list",
     "agx_conversation_read",
     "agx_task_status",
 })
+
+
+def get_localized_mcp_tools(*, readonly: bool = False, lang: str | None = None) -> list[dict[str, Any]]:
+    """按当前生效 UI 语言对 MCP_TOOLS 深拷贝翻译工具与参数 description（工具名、参数键名、enum 值 100% 不变）。"""
+    eff_lang = i18n.normalize_lang_code(lang) if lang else i18n.get_ui_lang()
+    if not eff_lang or eff_lang == "auto":
+        eff_lang = i18n.get_ui_lang()
+    base_tools = [t for t in MCP_TOOLS if t["name"] in READONLY_TOOL_NAMES] if readonly else MCP_TOOLS
+    localized = copy.deepcopy(base_tools)
+    for tool in localized:
+        if isinstance(tool.get("description"), str) and tool["description"]:
+            tool["description"] = i18n.tr(tool["description"], lang=eff_lang)
+        schema = tool.get("inputSchema")
+        if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+            for prop_spec in schema["properties"].values():
+                if isinstance(prop_spec, dict) and isinstance(prop_spec.get("description"), str) and prop_spec["description"]:
+                    prop_spec["description"] = i18n.tr(prop_spec["description"], lang=eff_lang)
+    return localized
 
 _TOOL_HANDLERS = {
     "agx_auth_status": _tool_auth_status,
@@ -1684,7 +1844,7 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
     if method == "initialize":
         client_ver = str(params.get("protocolVersion") or "").strip()
         chosen_ver = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
-        mode_note = "（当前会话受限于 readonly 只读安全策略）" if readonly else ""
+        mode_note = i18n.tr("（当前会话受限于 readonly 只读安全策略）") if readonly else ""
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1692,7 +1852,7 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
                 "protocolVersion": chosen_ver,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                "instructions": (
+                "instructions": i18n.tr(
                     f"通过 agx MCP 调用本机已登录的 Gemini 网页版 Agent/云端容器{mode_note}。"
                     "长任务请用 agx_task_start + agx_task_status 异步轮询；"
                     "若状态返回 needs_approval（154 操作确认卡），必须先向用户展示风险与命令原文并取得同意后再调 agx_task_reply(user_confirmed=true)。"
@@ -1704,11 +1864,7 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
 
     if method == "tools/list":
-        visible_tools = (
-            [t for t in TOOL_DEFINITIONS if t["name"] in READONLY_TOOL_NAMES]
-            if readonly
-            else TOOL_DEFINITIONS
-        )
+        visible_tools = get_localized_mcp_tools(readonly=readonly)
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": visible_tools}}
 
     if method == "tools/call":
@@ -1722,7 +1878,7 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
                 "id": msg_id,
                 "result": {
                     "isError": True,
-                    "content": [{"type": "text", "text": "参数错误: arguments 必须是 JSON 对象。"}],
+                    "content": [{"type": "text", "text": i18n.tr("参数错误: arguments 必须是 JSON 对象。")}],
                 },
             }
         if readonly and tool_name not in READONLY_TOOL_NAMES:
@@ -1733,7 +1889,7 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
                     "isError": True,
                     "content": [{
                         "type": "text",
-                        "text": f"安全策略拦截: 当前令牌或远程网关处于只读模式 (readonly)，禁止调用写操作工具 `{tool_name}`。",
+                        "text": i18n.tr(f"安全策略拦截: 当前令牌或远程网关处于只读模式 (readonly)，禁止调用写操作工具 `{tool_name}`。"),
                     }],
                 },
             }
@@ -1742,16 +1898,48 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
-                "error": {"code": -32601, "message": f"未知工具: {tool_name}"},
+                "error": {"code": -32601, "message": i18n.tr(f"未知工具: {tool_name}")},
             }
         try:
             result_obj = handler(tool_args)
+            image_blocks: list[dict[str, str]] = []
+            if isinstance(result_obj, dict):
+                svg_source = str(result_obj.get("text") or result_obj.get("display_text") or "")
+                if not svg_source and isinstance(result_obj.get("turns"), list) and result_obj["turns"]:
+                    last_turn = result_obj["turns"][-1]
+                    if isinstance(last_turn, dict):
+                        svg_source = str(last_turn.get("display_text") or last_turn.get("assistant_text") or last_turn.get("text") or "")
+                if svg_source and ("<svg" in svg_source.lower() or "image/svg+xml" in svg_source.lower()):
+                    try:
+                        import svg_render as _sr
+
+                        svg_items = _sr.render_svgs_for_return(svg_source)
+                        if svg_items:
+                            result_obj.setdefault(
+                                "rendered_svgs",
+                                [{k: v for k, v in it.items() if k != "png_base64"} for it in svg_items],
+                            )
+                            for it in svg_items:
+                                if it.get("png_base64"):
+                                    image_blocks.append(
+                                        {
+                                            "type": "image",
+                                            "data": str(it["png_base64"]),
+                                            "mimeType": "image/png",
+                                        }
+                                    )
+                    except Exception:  # noqa: BLE001
+                        image_blocks = []
+            content_list: list[dict[str, Any]] = [
+                {"type": "text", "text": json.dumps(result_obj, ensure_ascii=False, indent=2)},
+                *image_blocks,
+            ]
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
                     "isError": False,
-                    "content": [{"type": "text", "text": json.dumps(result_obj, ensure_ascii=False, indent=2)}],
+                    "content": content_list,
                     "structuredContent": result_obj,
                 },
             }

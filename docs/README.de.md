@@ -74,6 +74,7 @@ agx launch claude                                # Isolierte Claude-Code- / `agx
 agx                                              # Vollbild-TUI (Trackpad-Scrollen via DECSET 1007 + Maus-Kopieren + Live-tok/s)
 agx resume [Suchwort]                            # 40–200 Web-Verlaufsrunden fortsetzen (/more + automatische Chrome-Session-Erneuerung)
 agx chat "Prüfe @src/mcp_http.py"                # Direkt-CLI (@file bettet Text ein; --output-format json)
+agx lang de                                      # UI-Sprache wechseln (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang)
 ```
 
 | Schutzschicht | Garantie |

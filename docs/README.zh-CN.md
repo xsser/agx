@@ -105,6 +105,7 @@ agx                                              # 全屏 TUI (触控板/滚轮�
 agx resume [关键词]                               # 免传 ID 搜索接续 40~200 轮网页历史聊天 (Cookie 轮换过期自动从 Chrome 续期)
 agx -r https://share.gemini.google/ExAmPlEShArE  # 直接接续分享短链 / 网页 URL / c_xxx (加 --classic 切终端原生主屏幕回滚)
 agx chat "审阅 @src/mcp_http.py"                  # 单轮对话 (@file 内联本地文本; --output-format json)
+agx lang zh-CN                                   # 切换界面语言 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; 支持 --lang 与 /lang 热切)
 ```
 
 | TUI 快捷操作 | 功能 |

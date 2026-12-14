@@ -75,6 +75,7 @@ agx                                              # 풀스크린 TUI (트랙패�
 agx resume [키워드]                               # ID 없이 40~200턴 웹 채팅 검색·재개 (/more 더보기 및 Chrome 세션 자동 갱신)
 agx -r https://share.gemini.google/ExAmPlEShArE  # 공유 링크 / URL / c_xxx 이어하기 (--classic 네이티브 스크롤백)
 agx chat "@src/mcp_http.py 검토"                  # 단발성 CLI (@file 인라인 첨부; --output-format json)
+agx lang ko                                      # UI 언어 전환 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang 지원)
 ```
 
 **공인 제로 트러스트 방어 요약**

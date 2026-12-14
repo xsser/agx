@@ -75,6 +75,7 @@ agx                                              # フルスクリーン TUI (�
 agx resume [キーワード]                           # ID 不要で 40〜200 ターンの Web 履歴を検索・再開 (/more 対応・Chrome 自動セッション更新)
 agx -r https://share.gemini.google/ExAmPlEShArE  # 共有リンク / URL / c_xxx から再開 (--classic でネイティブスクロール)
 agx chat "@src/mcp_http.py を監査"                # 単発 CLI (@file 添付; --output-format json 対応)
+agx lang ja                                      # UI言語切替 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang 対応)
 ```
 
 **公開ゼロトラスト防御**
