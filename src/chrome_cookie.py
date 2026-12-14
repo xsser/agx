@@ -80,7 +80,7 @@ LINUX_BROWSERS: dict[str, tuple[str, str]] = {
 }
 
 _AUTO_REFRESH_LOCK = threading.Lock()
-_LAST_AUTO_REFRESH_TS = 0.0
+_LAST_AUTO_REFRESH_BY_TARGET: dict[str, float] = {}
 _MIN_REFRESH_INTERVAL_SEC = 10.0
 
 
@@ -534,26 +534,33 @@ def bootstrap_chrome_login(
 
 def try_auto_refresh_from_chrome(state: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
     """当请求遇到 1061 会话轮换过期且当前绑定了 Chrome 来源时，自动从本地 Chrome 刷新一次 Cookie 与 XSRF。"""
-    global _LAST_AUTO_REFRESH_TS
     if not is_supported_platform():
         return False, "", state
     src = state.get("cookie_source")
     if not isinstance(src, dict) or src.get("mode") != "chrome":
         return False, "", state
 
+    import agx_cli as ga
+
+    target_cookie_file = Path(str(state["_cookie_file"])) if state.get("_cookie_file") else ga.COOKIE_FILE
+    target_state_file = Path(str(state["_state_file"])) if state.get("_state_file") else ga.STATE_FILE
+    target_key = str(target_cookie_file)
+
     with _AUTO_REFRESH_LOCK:
         now = time.monotonic()
-        if (now - _LAST_AUTO_REFRESH_TS) < _MIN_REFRESH_INTERVAL_SEC:
-            import agx_cli as ga
-
-            return True, ga.load_cookie(), ga.load_state()
-        _LAST_AUTO_REFRESH_TS = now
+        last_ts = _LAST_AUTO_REFRESH_BY_TARGET.get(target_key, 0.0)
+        if (now - last_ts) < _MIN_REFRESH_INTERVAL_SEC:
+            cached_ck = ga.load_cookie(target_cookie_file) if target_cookie_file.exists() else ""
+            cached_st = ga.load_state(target_state_file)
+            for tk in ga._TRANSIENT_STATE_KEYS:
+                if tk in state and tk != "_refreshed_cookie":
+                    cached_st[tk] = state[tk]
+            return bool(cached_ck), cached_ck, cached_st
+        _LAST_AUTO_REFRESH_BY_TARGET[target_key] = now
 
         browser = str(src.get("browser") or "chrome")
         prof_id = str(src.get("profile_id") or "") or None
         try:
-            import agx_cli as ga
-
             sessions = scan_chrome_google_sessions(browser=browser, profile=prof_id)
             if not sessions and prof_id:
                 sessions = scan_chrome_google_sessions(browser=browser, profile=None)
@@ -561,24 +568,30 @@ def try_auto_refresh_from_chrome(state: dict[str, Any]) -> tuple[bool, str, dict
                 return False, "", state
 
             for cand in sessions:
-                ga.write_secret_file(ga.COOKIE_FILE, cand["cookie_str"] + "\n")
+                ga.write_secret_file(target_cookie_file, cand["cookie_str"] + "\n")
                 prev_au = str(state.get("authuser") or "").strip() or None
                 new_state = ga.perform_sync(
+                    cookie_file=target_cookie_file,
                     allow_unauth=False,
                     quiet=True,
                     authuser_override=prev_au,
+                    state_file=target_state_file,
+                    write_env=(target_state_file == ga.STATE_FILE),
                 )
                 if new_state.get("logged_in"):
-                    with ga._state_flock():
-                        disk = ga.load_state() or new_state
+                    with ga._state_flock(ga._lock_for_state_file(target_state_file)):
+                        disk = ga.load_state(target_state_file) or new_state
                         disk["cookie_source"] = {
                             "mode": "chrome",
                             "browser": cand["browser"],
                             "profile_id": cand["profile_id"],
                             "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                         }
-                        ga.save_state(disk)
+                        ga.save_state(disk, target_state_file)
                         new_state["cookie_source"] = disk["cookie_source"]
+                    for tk in ga._TRANSIENT_STATE_KEYS:
+                        if tk in state and tk != "_refreshed_cookie":
+                            new_state[tk] = state[tk]
                     return True, cand["cookie_str"], new_state
         except Exception:  # noqa: BLE001
             return False, "", state

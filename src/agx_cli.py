@@ -98,30 +98,50 @@ STATE_LOCK_FILE = BASE_DIR / ".session_state.lock"
 ENV_FILE = BASE_DIR / "session.env"
 REPL_HISTORY_FILE = BASE_DIR / ".repl_history"
 _STATE_LOCK = threading.RLock()
-_STATE_FLOCK_DEPTH = 0
+_STATE_FLOCK_DEPTHS: dict[Path, int] = {}
 _XSRF_LOCK = threading.RLock()
+_TRANSIENT_STATE_KEYS = frozenset({"_account_name", "_account_dir", "_cookie_file", "_state_file", "_refreshed_cookie"})
+
+
+def _state_file_from_state(state: dict[str, Any] | None = None, state_file: Path | None = None) -> Path:
+    if state_file is not None:
+        return Path(state_file)
+    if isinstance(state, dict) and state.get("_state_file"):
+        return Path(str(state["_state_file"]))
+    return STATE_FILE
+
+
+def _lock_for_state_file(target: Path) -> Path:
+    if target == STATE_FILE:
+        return STATE_LOCK_FILE
+    return target.with_name(f".{target.name}.lock")
 
 
 @contextmanager
-def _state_flock() -> Iterator[None]:
+def _state_flock(lock_file: Path | None = None) -> Iterator[None]:
     """可重入的进程内线程锁 + 跨进程 flock 排他文件锁，保护 session_state.json 并发读写。"""
-    global _STATE_FLOCK_DEPTH
+    target_lock = lock_file or STATE_LOCK_FILE
     with _STATE_LOCK:
         fd: int | None = None
-        if _STATE_FLOCK_DEPTH == 0:
-            STATE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(STATE_LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+        depth = _STATE_FLOCK_DEPTHS.get(target_lock, 0)
+        if depth == 0:
+            target_lock.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(target_lock), os.O_CREAT | os.O_RDWR, 0o600)
             try:
-                os.chmod(STATE_LOCK_FILE, 0o600)
+                os.chmod(target_lock, 0o600)
             except OSError:
                 pass
             fcntl.flock(fd, fcntl.LOCK_EX)
-        _STATE_FLOCK_DEPTH += 1
+        _STATE_FLOCK_DEPTHS[target_lock] = depth + 1
         try:
             yield
         finally:
-            _STATE_FLOCK_DEPTH -= 1
-            if _STATE_FLOCK_DEPTH == 0 and fd is not None:
+            new_depth = _STATE_FLOCK_DEPTHS.get(target_lock, 1) - 1
+            if new_depth <= 0:
+                _STATE_FLOCK_DEPTHS.pop(target_lock, None)
+            else:
+                _STATE_FLOCK_DEPTHS[target_lock] = new_depth
+            if new_depth <= 0 and fd is not None:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 finally:
@@ -1900,6 +1920,7 @@ def upload_media_attachments(
                 ref_ok, new_ck, new_st = _cc.try_auto_refresh_from_chrome(state)
                 if ref_ok and new_ck:
                     state.update(new_st)
+                    state["_refreshed_cookie"] = new_ck
                     return _upload_all(state, new_ck)
             except Exception:  # noqa: BLE001
                 pass
@@ -1949,13 +1970,14 @@ def load_cookie(cookie_file: Path | None = None) -> str:
     return ""
 
 
-def load_state() -> dict[str, Any]:
+def load_state(state_file: Path | None = None) -> dict[str, Any]:
     """读取本地会话状态缓存（受跨进程排他锁保护）。"""
-    with _state_flock():
-        if not STATE_FILE.exists():
+    target = state_file or STATE_FILE
+    with _state_flock(_lock_for_state_file(target)):
+        if not target.exists():
             return {}
         try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(target.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
         except (json.JSONDecodeError, OSError):
             return {}
@@ -2048,12 +2070,14 @@ def get_effective_defaults(state: dict[str, Any]) -> dict[str, str]:
     return merged
 
 
-def save_state(state: dict[str, Any]) -> None:
+def save_state(state: dict[str, Any], state_file: Path | None = None) -> None:
     """保存会话状态并保持 0600 权限（受跨进程排他锁保护）。"""
-    with _state_flock():
+    target = _state_file_from_state(state, state_file)
+    clean = {k: v for k, v in state.items() if k not in _TRANSIENT_STATE_KEYS}
+    with _state_flock(_lock_for_state_file(target)):
         write_secret_file(
-            STATE_FILE,
-            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+            target,
+            json.dumps(clean, ensure_ascii=False, indent=2) + "\n",
         )
 
 
@@ -2061,7 +2085,9 @@ def save_env_file(state: dict[str, Any]) -> None:
     """生成可直接 source 的环境变量文件（不硬编码明文 Cookie）。"""
     defaults = get_effective_defaults(state)
     rpc_prefix = normalize_rpc_prefix(str(state.get("rpc_prefix", DEFAULT_RPC_PREFIX)))
-    cookie_path_q = shlex.quote(str(COOKIE_FILE))
+    target_cookie = Path(str(state["_cookie_file"])) if state.get("_cookie_file") else COOKIE_FILE
+    target_env = (Path(str(state["_account_dir"])) / "session.env") if state.get("_account_dir") else ENV_FILE
+    cookie_path_q = shlex.quote(str(target_cookie))
     lines = [
         "# 由 agx sync 自动生成；可安全 source",
         f'if [ -f {cookie_path_q} ]; then export GEMINI_COOKIE="$(cat {cookie_path_q})"; fi',
@@ -2078,7 +2104,7 @@ def save_env_file(state: dict[str, Any]) -> None:
         f"export GEMINI_MODE_ID={shlex.quote(defaults['mode_id'])}",
         f"export GEMINI_EFFORT={shlex.quote(defaults['effort'])}",
     ]
-    write_secret_file(ENV_FILE, "\n".join(lines) + "\n")
+    write_secret_file(target_env, "\n".join(lines) + "\n")
 
 
 def parse_wiz_global_data(html: str) -> dict[str, Any]:
@@ -2543,9 +2569,12 @@ def perform_sync(
     authuser_override: str | None = None,
     palette: AnsiPalette | None = None,
     quiet: bool = False,
+    state_file: Path | None = None,
+    write_env: bool = True,
 ) -> dict[str, Any]:
     """抓取 /agent 页面、GraphQL XSRF 与可用模型列表，并写入本地配置缓存。"""
     pal = palette or AnsiPalette("auto")
+    target_state_file = state_file or STATE_FILE
     cookie_str = load_cookie(cookie_file)
     if not cookie_str and not allow_unauth:
         raise RuntimeError(
@@ -2555,7 +2584,7 @@ def perform_sync(
 
     cookies = cookie_to_dict(cookie_str)
     health = check_cookie_health(cookies)
-    prev = load_state()
+    prev = load_state(target_state_file)
     ucfg = _load_user_cfg()
     auth_cfg = ucfg.get("auth") if isinstance(ucfg.get("auth"), dict) else {}
     proto_cfg = ucfg.get("protocol") if isinstance(ucfg.get("protocol"), dict) else {}
@@ -2691,13 +2720,18 @@ def perform_sync(
     }
     if detected_gql_sig:
         state["gql_sub_signature"] = detected_gql_sig
-    with _state_flock():
-        latest_prev = load_state() or prev
+    if target_state_file != STATE_FILE:
+        state["_state_file"] = str(target_state_file)
+        state["_account_dir"] = str(target_state_file.parent)
+        state["_cookie_file"] = str(cookie_file or (target_state_file.parent / "cookie.txt"))
+    with _state_flock(_lock_for_state_file(target_state_file)):
+        latest_prev = load_state(target_state_file) or prev
         for keep_key in ("last_conversation", "defaults", "cookie_source"):
             if keep_key in latest_prev:
                 state[keep_key] = latest_prev[keep_key]
-        save_state(state)
-        save_env_file(state)
+        save_state(state, target_state_file)
+        if write_env:
+            save_env_file(state)
     if not quiet:
         print_sync_report(state, show_secrets=show_secrets, palette=pal)
     return state
@@ -3607,8 +3641,9 @@ def summarize_graphql_items(
                 status_updates.append(s)
 
     if conv_id and persist_conversation:
-        with _state_flock():
-            disk_state = load_state()
+        target_sf = _state_file_from_state(state)
+        with _state_flock(_lock_for_state_file(target_sf)):
+            disk_state = load_state(target_sf)
             base_st = disk_state if disk_state else state
             prev_last = base_st.get("last_conversation", {}) if isinstance(base_st.get("last_conversation"), dict) else {}
             same_conv = prev_last.get("conversationId") == conv_id
@@ -3624,7 +3659,7 @@ def summarize_graphql_items(
                     last_conv["parentResponseId"] = str(prev_last["parentResponseId"])
                 state["last_conversation"] = last_conv
                 base_st["last_conversation"] = last_conv
-                save_state(base_st)
+                save_state(base_st, target_sf)
 
     return {
         "phases": phases,
@@ -5099,23 +5134,27 @@ def _refresh_xsrf_threadsafe(
     timeout: int = 20,
 ) -> str:
     """并发安全地刷新 GraphQL XSRF 令牌（不覆盖用户现有会话坐标）。"""
+    target_sf = _state_file_from_state(state)
     with _XSRF_LOCK:
-        disk_state = load_state()
+        disk_state = load_state(target_sf)
         disk_xsrf = str(disk_state.get("graphql_xsrf") or "")
         if disk_xsrf and disk_xsrf != stale_xsrf:
             state["graphql_xsrf"] = disk_xsrf
             return disk_xsrf
         _, new_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=timeout)
         if new_xsrf:
-            with _state_flock():
-                latest = load_state()
+            with _state_flock(_lock_for_state_file(target_sf)):
+                latest = load_state(target_sf)
                 if latest:
                     latest["graphql_xsrf"] = new_xsrf
-                    save_state(latest)
+                    for tk in _TRANSIENT_STATE_KEYS:
+                        if tk in state:
+                            latest[tk] = state[tk]
+                    save_state(latest, target_sf)
                     save_env_file(latest)
                 else:
                     state["graphql_xsrf"] = new_xsrf
-                    save_state(state)
+                    save_state(state, target_sf)
                     save_env_file(state)
             state["graphql_xsrf"] = new_xsrf
         return new_xsrf

@@ -30,6 +30,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+import account_pool as ap
 import agx_cli as ga
 import model_bridge as mb
 
@@ -1160,6 +1161,11 @@ class _LiveRuntimeStore:
                 self._state_sig = ssig
 
             if (not cookie_str or not self._state.get("logged_in")) and not env_cookie:
+                pool_cands = ap.iter_candidate_accounts()
+                for cand in pool_cands:
+                    acct_ck, acct_st = ap.load_account_auth(cand["name"])
+                    if acct_ck or acct_st.get("logged_in"):
+                        return acct_ck, acct_st
                 now_m = time.monotonic()
                 if now_m - self._last_chrome_probe_ts >= 30.0:
                     self._last_chrome_probe_ts = now_m
@@ -1259,7 +1265,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "Content-Type, Authorization, x-api-key, api-key, anthropic-version, anthropic-beta, "
             "OpenAI-Beta, OpenAI-Organization, x-goog-api-key, x-goog-api-client, "
             "x-goog-user-project, x-agx-effort, x-agx-transport, "
-            "x-agx-conversation-id",
+            "x-agx-conversation-id, x-agx-account",
         )
 
     def _has_unread_request_body(self) -> bool:
@@ -1387,6 +1393,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         status_code = 200
         model_label = ""
         action_label = ""
+        self._selected_account = ""
 
         with self.server.stats_lock:
             self.server.total_requests += 1
@@ -1405,23 +1412,33 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             if kind == "health":
                 _, state = self.server.runtime_store.get_auth_and_state()
                 urls = build_gateway_urls(cfg, actual_port=self.server.server_port)
-                self._send_json(
-                    200,
-                    {
-                        "status": "ok",
-                        "service": "agx-vertex-gateway",
-                        "protocols": ["vertex", "gemini", "openai-chat", "openai-responses", "anthropic-messages"],
-                        "baseUrl": urls["base_url"],
-                        "openaiBaseUrl": urls["openai_base_url"],
-                        "anthropicBaseUrl": urls["anthropic_base_url"],
-                        "vertexProjectBaseUrl": urls["vertex_project_base"],
-                        "vertexExpressBaseUrl": urls["vertex_express_base"],
-                        "project": urls["project"],
-                        "location": urls["location"],
-                        "loggedIn": bool(state.get("logged_in")),
-                        "uptimeSeconds": round(time.time() - self.server.started_at, 1),
-                    },
-                )
+                pool_cfg = ap.load_pool_config()
+                pool_accts = [a for a in (pool_cfg.get("accounts") or []) if isinstance(a, dict) and a.get("enabled", True)]
+                logged_in = bool(state.get("logged_in"))
+                if not logged_in and pool_accts:
+                    for pa in pool_accts:
+                        p_ck, p_st = ap.load_account_auth(pa["name"])
+                        if p_st.get("logged_in") or p_ck:
+                            logged_in = True
+                            break
+                health_payload: dict[str, Any] = {
+                    "status": "ok",
+                    "service": "agx-vertex-gateway",
+                    "protocols": ["vertex", "gemini", "openai-chat", "openai-responses", "anthropic-messages"],
+                    "baseUrl": urls["base_url"],
+                    "openaiBaseUrl": urls["openai_base_url"],
+                    "anthropicBaseUrl": urls["anthropic_base_url"],
+                    "vertexProjectBaseUrl": urls["vertex_project_base"],
+                    "vertexExpressBaseUrl": urls["vertex_express_base"],
+                    "project": urls["project"],
+                    "location": urls["location"],
+                    "loggedIn": logged_in,
+                    "uptimeSeconds": round(time.time() - self.server.started_at, 1),
+                }
+                if pool_accts:
+                    health_payload["accounts"] = len(pool_accts)
+                    health_payload["activeAccount"] = str(pool_cfg.get("active") or "")
+                self._send_json(200, health_payload)
                 return
 
             # 所有业务端点强制 API Key 鉴权
@@ -1610,6 +1627,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     "path": parsed_url.path,
                     "model": model_label,
                     "action": action_label,
+                    "account": getattr(self, "_selected_account", ""),
                     "status": status_code,
                     "elapsed": round(elapsed, 2),
                 })
@@ -1735,7 +1753,14 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 cookie_str,
                 timeout=min(60, max(15, int(self.server.upstream_timeout))),
             )
-            eff_cookie = ga.load_cookie() or cookie_str
+            refreshed_ck = str(state.pop("_refreshed_cookie", "") or "")
+            if refreshed_ck:
+                eff_cookie = refreshed_ck
+            elif state.get("_cookie_file"):
+                cf = Path(str(state["_cookie_file"]))
+                eff_cookie = (ga.load_cookie(cf) if cf.exists() else "") or cookie_str
+            else:
+                eff_cookie = ga.load_cookie() or cookie_str
             return attachments, eff_cookie
         except ga.ScottyUploadError as exc:
             if exc.status_code in (401, 403):
@@ -1763,7 +1788,62 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
+    def _run_with_account_failover(
+        self,
+        state: dict[str, Any],
+        cookie_str: str,
+        attempt_fn: Callable[[dict[str, Any], str, str], int],
+        *,
+        committed_ref: list[bool] | None = None,
+    ) -> int:
+        preferred = (self.headers.get("x-agx-account") or "").strip() or None
+        candidates = ap.iter_candidate_accounts(preferred=preferred)
+        if not candidates:
+            self._selected_account = str(state.get("_account_name") or "")
+            return attempt_fn(state, cookie_str, self._selected_account)
+
+        for idx, acct in enumerate(candidates):
+            acct_name = str(acct["name"])
+            is_last = idx == len(candidates) - 1
+            acct_cookie, acct_state = ap.load_account_auth(acct_name)
+            self._selected_account = acct_name
+            if committed_ref is not None:
+                committed_ref[0] = False
+            try:
+                status = attempt_fn(acct_state, acct_cookie, acct_name)
+                if status >= 400:
+                    should_cd, cd_sec = ap.is_failover_error(status)
+                    if should_cd:
+                        ap.mark_account_cooldown(acct_name, f"HTTP {status}", seconds=cd_sec)
+                else:
+                    ap.mark_account_healthy(acct_name)
+                return status
+            except (VertexApiError, mb.ProtocolApiError) as exc:
+                if committed_ref is not None and committed_ref[0]:
+                    raise
+                should_failover, cd_sec = ap.is_failover_error(exc.http_code)
+                if should_failover:
+                    ap.mark_account_cooldown(acct_name, exc.message, seconds=cd_sec)
+                    if not is_last:
+                        continue
+                raise
+        raise VertexApiError(502, "UNAVAILABLE", "No candidate accounts available.")
+
     def _handle_generate_content(
+        self,
+        route: dict[str, Any],
+        body: dict[str, Any],
+        cfg: dict[str, Any],
+        state: dict[str, Any],
+        cookie_str: str,
+    ) -> int:
+        return self._run_with_account_failover(
+            state,
+            cookie_str,
+            lambda st, ck, _acct: self._handle_generate_content_once(route, body, cfg, st, ck),
+        )
+
+    def _handle_generate_content_once(
         self,
         route: dict[str, Any],
         body: dict[str, Any],
@@ -1846,6 +1926,27 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         *,
         sse: bool,
     ) -> int:
+        committed_ref = [False]
+        return self._run_with_account_failover(
+            state,
+            cookie_str,
+            lambda st, ck, _acct: self._handle_stream_generate_content_once(
+                route, body, cfg, st, ck, sse=sse, committed_ref=committed_ref
+            ),
+            committed_ref=committed_ref,
+        )
+
+    def _handle_stream_generate_content_once(
+        self,
+        route: dict[str, Any],
+        body: dict[str, Any],
+        cfg: dict[str, Any],
+        state: dict[str, Any],
+        cookie_str: str,
+        *,
+        sse: bool,
+        committed_ref: list[bool] | None = None,
+    ) -> int:
         prep = self._prepare_upstream_turn(route, body, cfg, state, cookie_str)
         attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="vertex")
         create_time = _utc_iso_now()
@@ -1880,6 +1981,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Connection", "close")
             self.end_headers()
             headers_committed = True
+            if committed_ref is not None:
+                committed_ref[0] = True
             if not sse:
                 self._write_http_chunk(b"[\n", use_chunked)
 
@@ -2083,6 +2186,25 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         state: dict[str, Any],
         cookie_str: str,
     ) -> int:
+        committed_ref = [False]
+        return self._run_with_account_failover(
+            state,
+            cookie_str,
+            lambda st, ck, _acct: self._handle_openai_chat_completions_once(
+                body, cfg, st, ck, committed_ref=committed_ref
+            ),
+            committed_ref=committed_ref,
+        )
+
+    def _handle_openai_chat_completions_once(
+        self,
+        body: dict[str, Any],
+        cfg: dict[str, Any],
+        state: dict[str, Any],
+        cookie_str: str,
+        *,
+        committed_ref: list[bool] | None = None,
+    ) -> int:
         prep = self._prepare_compat_protocol_turn(
             "openai", mb.compile_openai_chat_to_prompt, body, cfg, state, cookie_str
         )
@@ -2193,6 +2315,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Connection", "close")
             self.end_headers()
             headers_committed = True
+            if committed_ref is not None:
+                committed_ref[0] = True
             role_chunk = {
                 "id": chat_id,
                 "object": "chat.completion.chunk",
@@ -2393,6 +2517,25 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         state: dict[str, Any],
         cookie_str: str,
     ) -> int:
+        committed_ref = [False]
+        return self._run_with_account_failover(
+            state,
+            cookie_str,
+            lambda st, ck, _acct: self._handle_openai_responses_once(
+                body, cfg, st, ck, committed_ref=committed_ref
+            ),
+            committed_ref=committed_ref,
+        )
+
+    def _handle_openai_responses_once(
+        self,
+        body: dict[str, Any],
+        cfg: dict[str, Any],
+        state: dict[str, Any],
+        cookie_str: str,
+        *,
+        committed_ref: list[bool] | None = None,
+    ) -> int:
         prep = self._prepare_compat_protocol_turn(
             "openai", mb.compile_openai_responses_to_prompt, body, cfg, state, cookie_str
         )
@@ -2526,6 +2669,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                         self.send_header("Connection", "close")
                     self.end_headers()
                     headers_committed = True
+                    if committed_ref is not None:
+                        committed_ref[0] = True
                     base_resp = {
                         "id": resp_id,
                         "object": "response",
@@ -2757,6 +2902,25 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         state: dict[str, Any],
         cookie_str: str,
     ) -> int:
+        committed_ref = [False]
+        return self._run_with_account_failover(
+            state,
+            cookie_str,
+            lambda st, ck, _acct: self._handle_anthropic_messages_once(
+                body, cfg, st, ck, committed_ref=committed_ref
+            ),
+            committed_ref=committed_ref,
+        )
+
+    def _handle_anthropic_messages_once(
+        self,
+        body: dict[str, Any],
+        cfg: dict[str, Any],
+        state: dict[str, Any],
+        cookie_str: str,
+        *,
+        committed_ref: list[bool] | None = None,
+    ) -> int:
         prep = self._prepare_compat_protocol_turn(
             "anthropic", mb.compile_anthropic_messages_to_prompt, body, cfg, state, cookie_str
         )
@@ -2869,6 +3033,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                         self.send_header("Connection", "close")
                     self.end_headers()
                     headers_committed = True
+                    if committed_ref is not None:
+                        committed_ref[0] = True
                     msg_start = {
                         "type": "message_start",
                         "message": {
@@ -3671,8 +3837,9 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
         st = int(entry.get("status", 200))
         badge = pal.ok(str(st)) if st < 400 else pal.error(str(st))
         mdl = f" [{entry['model']}]" if entry.get("model") else ""
+        acct = f" @{entry['account']}" if entry.get("account") else ""
         print(
-            f"{pal.meta(entry['time'])} {entry['method']} {entry['path']}{mdl} -> {badge} ({entry['elapsed']:.2f}s)",
+            f"{pal.meta(entry['time'])} {entry['method']} {entry['path']}{mdl}{acct} -> {badge} ({entry['elapsed']:.2f}s)",
             flush=True,
         )
 
