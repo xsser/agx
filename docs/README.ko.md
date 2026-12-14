@@ -78,6 +78,20 @@ agx chat "@src/mcp_http.py 검토"                  # 단발성 CLI (@file 인�
 agx lang ko                                      # UI 언어 전환 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang 지원)
 ```
 
+<img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **멀티 계정 풀 및 자동 장애 조치**
+
+여러 Google 계정을 등록할 수 있습니다. 각 계정의 쿠키와 세션 상태는 `~/.config/agx/accounts/<이름>/`에 따로 저장되며, 게이트웨이는 업스트림 요청을 확정하기 전에 다음 사용 가능한 계정으로 전환합니다.
+
+```bash
+agx account add work --browser chrome --authuser 1   # 계정 이름, 브라우저, Google 계정 슬롯
+agx account list                                    # 현재 계정, 모델, 쿨다운 확인
+agx account use work                                # 기본 계정으로 설정
+agx account refresh --all                           # 브라우저에서 모든 계정 새로고침
+agx account remove work                             # 계정과 로컬 파일 제거
+```
+
+쿨다운: `429`는 5분, `401/403`은 2분, `502/503/504`는 1분. 모델 요청은 해당 모델을 제공하는 계정으로만 라우팅됩니다. `GET /health`는 `accounts` / `activeAccount`를 반환하고, `GET /v1/models`는 활성화된 모든 계정의 모델을 병합합니다.
+
 **공인 제로 트러스트 방어 요약**
 
 | 방어 계층 | 보안 보장 |

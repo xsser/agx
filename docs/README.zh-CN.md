@@ -115,6 +115,20 @@ agx lang zh-CN                                   # 切换界面语言 (auto|en|z
 | `Ctrl+P` / `/resume` / `/more [N]` | 回答 `151` 问卷与 `154` 确认卡 / 搜索切换网页会话 / 拉取最多 `200` 轮更早历史 (`/top`, `/bottom`) |
 | `/copy [code\|编号]` / `/export` | 一键复制清洗后回复或第 N 个代码块 / 导出 `0600` Markdown |
 
+<img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **多账号池与自动故障切换**
+
+可注册多个 Google 账号，每个账号的 Cookie 与会话状态独立保存在 `~/.config/agx/accounts/<名称>/`；网关在上游请求提交前自动切换到下一个可用账号。
+
+```bash
+agx account add work --browser chrome --authuser 1   # 账号别名、浏览器、Google 账号槽位
+agx account list                                    # 查看当前账号、模型与冷却状态
+agx account use work                                # 设为默认账号
+agx account refresh --all                           # 从浏览器刷新全部账号
+agx account remove work                             # 移除账号及其本地文件
+```
+
+冷却时间：`429` 为 5 分钟，`401/403` 为 2 分钟，`502/503/504` 为 1 分钟。模型请求只会路由到提供该模型的账号。`GET /health` 返回 `accounts` / `activeAccount`；`GET /v1/models` 合并所有启用账号的模型。
+
 **公网零信任安全防线**
 
 | 防护层 | 安全保证 |

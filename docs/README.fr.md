@@ -77,6 +77,20 @@ agx chat "Audite @src/mcp_http.py"               # CLI direct (@file joint un te
 agx lang fr                                      # Changer la langue de l'interface (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang)
 ```
 
+<img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **Pool multi-compte et bascule automatique**
+
+Enregistrez plusieurs comptes Google. Chaque compte conserve ses cookies et son état de session dans `~/.config/agx/accounts/<nom>/` ; la passerelle bascule vers le compte suivant disponible avant de valider une requête upstream.
+
+```bash
+agx account add work --browser chrome --authuser 1   # alias, navigateur et emplacement du compte Google
+agx account list                                    # compte actif, modèles et temporisations
+agx account use work                                # définir le compte par défaut
+agx account refresh --all                           # actualiser tous les comptes depuis le navigateur
+agx account remove work                             # supprimer le compte et ses fichiers locaux
+```
+
+Temporisations : `429` pendant 5 min, `401/403` pendant 2 min, `502/503/504` pendant 1 min. Les requêtes de modèle ne sont envoyées qu'aux comptes qui exposent ce modèle. `GET /health` renvoie `accounts` / `activeAccount` ; `GET /v1/models` fusionne les modèles de tous les comptes actifs.
+
 | Protection | Garantie |
 |---|---|
 | **Chemin furtif 192 bits** | `404` vide sans en-tête `Server` sur tout autre chemin (invisible aux scanners CT) |

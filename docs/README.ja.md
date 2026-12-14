@@ -78,6 +78,20 @@ agx chat "@src/mcp_http.py を監査"                # 単発 CLI (@file 添付;
 agx lang ja                                      # UI言語切替 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang 対応)
 ```
 
+<img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **マルチアカウントプールと自動フェイルオーバー**
+
+複数の Google アカウントを登録できます。各アカウントの Cookie とセッション状態は `~/.config/agx/accounts/<名前>/` に個別保存され、ゲートウェイは上流リクエストを確定する前に次の利用可能なアカウントへ切り替えます。
+
+```bash
+agx account add work --browser chrome --authuser 1   # アカウント名、ブラウザ、Google アカウントのスロット
+agx account list                                    # 現在のアカウント、モデル、クールダウンを表示
+agx account use work                                # 既定のアカウントに設定
+agx account refresh --all                           # ブラウザから全アカウントを更新
+agx account remove work                             # アカウントとローカルファイルを削除
+```
+
+クールダウン: `429` は 5 分、`401/403` は 2 分、`502/503/504` は 1 分。モデルのリクエストはそのモデルを提供するアカウントにのみルーティングされます。`GET /health` は `accounts` / `activeAccount` を返し、`GET /v1/models` は有効な全アカウントのモデルを統合します。
+
 **公開ゼロトラスト防御**
 
 | 防御層 | 内容 |

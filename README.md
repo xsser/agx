@@ -98,6 +98,20 @@ agx launch agy                                   # Isolated Antigravity CLI sess
 | **Anthropic Compatible** | `http://127.0.0.1:18080` | `POST /v1/messages` (`thinking` + `signature_delta` + `tool_use` / `tool_result`), `POST /v1/messages/count_tokens` |
 | **Gemini / Vertex AI** | `http://127.0.0.1:18080` | `:generateContent`, `:streamGenerateContent?alt=sse` (`thought` + `functionCall`), `google-genai` SDK |
 
+<img src="assets/gemini.svg" width="16" height="16" align="absmiddle" /> **Multi-Account Pool &amp; Automatic Failover**
+
+Register multiple Google accounts once. Each account keeps its own cookie/state under `~/.config/agx/accounts/<name>/`; the gateway rotates to the next available account before an upstream request is committed.
+
+```bash
+agx account add work --browser chrome --authuser 1   # alias, browser profile, Google account slot
+agx account list                                    # active account, models, cooldowns
+agx account use work                                # set the default account
+agx account refresh --all                           # refresh every account from the browser
+agx account remove work                             # remove the account and its local files
+```
+
+Cooldowns: `429` for 5m, `401/403` for 2m, `502/503/504` for 1m. Model requests are routed only to accounts that expose that model. `GET /health` returns `accounts` / `activeAccount`; `GET /v1/models` merges the models of every enabled account.
+
 <img src="assets/gemini.svg" width="16" height="16" align="absmiddle" /> **Terminal TUI &amp; One-Shot CLI**
 
 ```bash

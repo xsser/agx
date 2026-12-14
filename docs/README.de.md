@@ -77,6 +77,20 @@ agx chat "Prüfe @src/mcp_http.py"                # Direkt-CLI (@file bettet Tex
 agx lang de                                      # UI-Sprache wechseln (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang)
 ```
 
+<img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **Multi-Account-Pool und automatischer Failover**
+
+Registriere mehrere Google-Konten. Jedes Konto speichert Cookies und Sitzungsstatus unter `~/.config/agx/accounts/<Name>/`; das Gateway wechselt vor dem Abschluss einer Upstream-Anfrage auf das nächste verfügbare Konto.
+
+```bash
+agx account add work --browser chrome --authuser 1   # Alias, Browser und Google-Konto-Slot
+agx account list                                    # aktives Konto, Modelle und Cooldowns
+agx account use work                                # Standardkonto festlegen
+agx account refresh --all                           # alle Konten aus dem Browser aktualisieren
+agx account remove work                             # Konto und lokale Dateien entfernen
+```
+
+Cooldowns: `429` für 5 Min., `401/403` für 2 Min., `502/503/504` für 1 Min. Modellanfragen werden nur an Konten geleitet, die dieses Modell anbieten. `GET /health` liefert `accounts` / `activeAccount`; `GET /v1/models` führt die Modelle aller aktiven Konten zusammen.
+
 | Schutzschicht | Garantie |
 |---|---|
 | **192-Bit-Stealth-Pfad** | Falsche Pfade liefern leeres `404` ohne `Server`-Header (unsichtbar für CT-Scanner) |

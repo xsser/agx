@@ -77,6 +77,20 @@ agx chat "審閱 @src/mcp_http.py"                  # 單輪 CLI (@file 內嵌�
 agx lang zh-TW                                   # 切換介面語言 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; 支援 --lang 與 /lang 即時切換)
 ```
 
+<img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **多帳號池與自動容錯切換**
+
+可註冊多個 Google 帳號，每個帳號的 Cookie 與工作階段狀態獨立保存在 `~/.config/agx/accounts/<名稱>/`；閘道會在上游請求提交前自動切換到下一個可用帳號。
+
+```bash
+agx account add work --browser chrome --authuser 1   # 帳號別名、瀏覽器、Google 帳號槽位
+agx account list                                    # 查看目前帳號、模型與冷卻狀態
+agx account use work                                # 設為預設帳號
+agx account refresh --all                           # 從瀏覽器重新整理全部帳號
+agx account remove work                             # 移除帳號及其本機檔案
+```
+
+冷卻時間：`429` 為 5 分鐘，`401/403` 為 2 分鐘，`502/503/504` 為 1 分鐘。模型請求只會路由到提供該模型的帳號。`GET /health` 傳回 `accounts` / `activeAccount`；`GET /v1/models` 合併所有啟用帳號的模型。
+
 | 防護層 | 安全保證 |
 |---|---|
 | **192-bit 隱藏路徑** | 未命中前綴靜默回傳空體 `404` 並抹除 `Server` 標頭，CT 日誌掃描器零指紋可辨 |
