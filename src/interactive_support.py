@@ -20,6 +20,7 @@ import sys
 import time
 import urllib.parse
 import uuid
+from pathlib import Path
 from typing import Any
 
 ACTION_CARD_URL_RE = re.compile(r"https?://googleusercontent\.com/action_card_content/[A-Za-z0-9_-]+")
@@ -649,8 +650,9 @@ def hydrate_summary_interactive_prompts(
             if target_turn.get("responseId") and not summary.get("responseId"):
                 summary["responseId"] = str(target_turn["responseId"])
             if persist_conversation and cid and (summary.get("requestId") or summary.get("responseId")):
-                with ga._state_flock():
-                    disk_st = ga.load_state()
+                target_sf = ga._state_file_from_state(state)
+                with ga._state_flock(ga._lock_for_state_file(target_sf)):
+                    disk_st = ga.load_state(target_sf)
                     base_st = disk_st if disk_st else state
                     last_conv = dict(base_st.get("last_conversation") or {})
                     last_conv["conversationId"] = cid
@@ -660,7 +662,7 @@ def hydrate_summary_interactive_prompts(
                         last_conv["parentResponseId"] = str(summary["responseId"])
                     state["last_conversation"] = last_conv
                     base_st["last_conversation"] = last_conv
-                    ga.save_state(base_st)
+                    ga.save_state(base_st, target_sf)
 
     return summary
 
@@ -752,7 +754,15 @@ def fetch_account_conversations(
             # MaZiqc 在 Cookie 过期退化为访客态时可能返回 HTTP 200 + 空数组；在线核验一次真实登录态以区分"真新号 0 记录"与"Cookie 已过期"
             try:
                 old_snlm0e = str(state.get("snlm0e") or "")
-                synced = ga.perform_sync(allow_unauth=False, quiet=True)
+                target_cf = Path(str(state["_cookie_file"])) if state.get("_cookie_file") else None
+                target_sf = Path(str(state["_state_file"])) if state.get("_state_file") else None
+                synced = ga.perform_sync(
+                    cookie_file=target_cf,
+                    allow_unauth=False,
+                    quiet=True,
+                    state_file=target_sf,
+                    write_env=(target_sf is None),
+                )
                 state.update(synced)
                 if not synced.get("logged_in"):
                     need_chrome_recover = True
@@ -850,7 +860,8 @@ def run_conversation_picker_cli(
         if res.get("refreshed_from_chrome"):
             import agx_cli as _ga
 
-            cookie_str = _ga.load_cookie() or cookie_str
+            cf = Path(str(state["_cookie_file"])) if state.get("_cookie_file") else None
+            cookie_str = (_ga.load_cookie(cf) if cf else _ga.load_cookie()) or cookie_str
         if res.get("auth_expired") and not res.get("conversations"):
             print(pal.error("当前登录 Cookie 已过期失效，请先在终端运行一次 `agx login` 自动连接本机 Chrome。"))
         seen_ids = {c["id"] for c in all_convs}
@@ -928,7 +939,8 @@ def _search_account_conversations_by_title(
             allow_interactive_bootstrap=(page_idx == 0 and sys.stdin.isatty()),
         )
         if res.get("refreshed_from_chrome"):
-            cur_ck = ga.load_cookie() or cur_ck
+            cf = Path(str(state["_cookie_file"])) if state.get("_cookie_file") else None
+            cur_ck = (ga.load_cookie(cf) if cf else ga.load_cookie()) or cur_ck
         if res.get("http_status") != "200":
             break
         convs = list(res.get("conversations") or [])

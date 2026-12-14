@@ -6066,16 +6066,15 @@ def stream_gemini_turn_with_failover(
 
 
 def _load_initial_auth_with_pool() -> tuple[str, dict[str, Any]]:
-    """加载默认会话凭证；若根配置未登录且账号池已配置，则回退加载池中首个可用账号。"""
+    """加载默认会话凭证；若已配置账号池则优先使用 active 账号并合并全池可用模型。"""
     import account_pool as ap
 
+    for cand in ap.iter_candidate_accounts():
+        acct_ck, acct_st = ap.load_account_auth(cand["name"])
+        if acct_ck or acct_st.get("logged_in"):
+            return acct_ck, ap.merge_pool_available_models(acct_st)
     cookie_str = load_cookie()
     state = load_state()
-    if (not cookie_str or not state.get("logged_in")):
-        for cand in ap.iter_candidate_accounts():
-            acct_ck, acct_st = ap.load_account_auth(cand["name"])
-            if acct_ck or acct_st.get("logged_in"):
-                return acct_ck, acct_st
     return cookie_str, state
 
 
@@ -6844,6 +6843,9 @@ def cmd_models(args: argparse.Namespace) -> int:
         if models:
             state["available_models"] = models
             save_state(state)
+            import account_pool as ap
+
+            state = ap.merge_pool_available_models(state)
 
     defaults = get_effective_defaults(state)
     models = state.get("available_models", [])
@@ -7318,6 +7320,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
             args.parent_response_id = str(summary["responseId"])
         args.cont = False
         cur_prompt = chosen_reply
+        cur_images = []
         cur_attachments = None
         print(pal.accent(f"\n❯ 已提交选择，正在继续对话…\n"), flush=True)
 
@@ -7961,7 +7964,7 @@ class ReplSession:
                     except Exception:  # noqa: BLE001
                         pass
                 return True
-            latest = load_state()
+            latest = load_state(_state_file_from_state(self.state))
             last = latest.get("last_conversation", {})
             if isinstance(last, dict) and last.get("conversationId"):
                 self.conv_id = str(last["conversationId"])
@@ -7996,12 +7999,13 @@ class ReplSession:
                 "feature_mode": self.feature_mode,
                 "routing_variant_id": self.routing_variant_id,
             }
-            with _state_flock():
-                disk_st = load_state()
+            target_sf = _state_file_from_state(self.state)
+            with _state_flock(_lock_for_state_file(target_sf)):
+                disk_st = load_state(target_sf)
                 base_st = disk_st if disk_st else self.state
                 base_st["defaults"] = new_defaults
                 self.state["defaults"] = new_defaults
-                save_state(base_st)
+                save_state(base_st, target_sf)
                 save_env_file(base_st)
             try:
                 import user_config as _uc

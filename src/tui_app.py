@@ -3271,12 +3271,13 @@ class GeminiTuiApp:
                 "feature_mode": self.feature_mode,
                 "routing_variant_id": self.routing_variant_id,
             }
-            with ga._state_flock():
-                disk_st = ga.load_state()
+            target_sf = ga._state_file_from_state(self.state)
+            with ga._state_flock(ga._lock_for_state_file(target_sf)):
+                disk_st = ga.load_state(target_sf)
                 base_st = disk_st if disk_st else self.state
                 base_st["defaults"] = new_defaults
                 self.state["defaults"] = new_defaults
-                ga.save_state(base_st)
+                ga.save_state(base_st, target_sf)
                 ga.save_env_file(base_st)
             try:
                 import user_config as _uc
@@ -3292,7 +3293,9 @@ class GeminiTuiApp:
             return True
 
         if cmd_l == "/models":
-            catalog = vg.build_vertex_model_catalog(self.state)
+            import account_pool as ap
+
+            catalog = vg.build_vertex_model_catalog(ap.merge_pool_available_models(self.state))
             lines = [f"当前模型: {self.current_model_display()}"]
             for item in catalog[:10]:
                 lines.append(f"• {item['baseModelId']:22s} -> {item['displayName']}")
@@ -3414,7 +3417,9 @@ class GeminiTuiApp:
                 state_file=target_sf,
                 write_env=(target_sf is None),
             )
-            self.state = new_state
+            import account_pool as ap
+
+            self.state = ap.merge_pool_available_models(new_state)
             self.cookie_str = ga.load_cookie(target_cf) if target_cf else ga.load_cookie()
             avail_cnt = len(self.state.get("available_models") or [])
             self.add_notice(

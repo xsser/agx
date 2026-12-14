@@ -681,12 +681,22 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
 
 def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
     verify = bool(args.get("verify", False))
-    state = ga.load_state()
-    cookie_str = ga.load_cookie()
+    cookie_str, state = ga._load_initial_auth_with_pool()
     sync_error = ""
     if cookie_str and (verify or not state.get("synced_at")):
+        target_cf = Path(str(state["_cookie_file"])) if state.get("_cookie_file") else None
+        target_sf = Path(str(state["_state_file"])) if state.get("_state_file") else None
         try:
-            state = ga.perform_sync(allow_unauth=False, quiet=True)
+            state = ga.perform_sync(
+                cookie_file=target_cf,
+                allow_unauth=False,
+                quiet=True,
+                state_file=target_sf,
+                write_env=(target_sf is None),
+            )
+            import account_pool as ap
+
+            state = ap.merge_pool_available_models(state)
         except Exception as exc:  # noqa: BLE001
             sync_error = _redact_diagnostic(str(exc))
     if not state.get("logged_in"):
@@ -1170,8 +1180,9 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
 
     if bool(args.get("update_global", False)) and (m_val or e_val or f_val):
         touched_keys: set[str] = set()
-        with ga._state_flock():
-            st_mut = ga.load_state() or state
+        target_sf = Path(str(state["_state_file"])) if state.get("_state_file") else None
+        with ga._state_flock(ga._lock_for_state_file(target_sf) if target_sf else None):
+            st_mut = (ga.load_state(target_sf) if target_sf else ga.load_state()) or state
             saved = dict(st_mut.get("defaults") or {}) if isinstance(st_mut.get("defaults"), dict) else {}
             if m_val:
                 is_exact_hex = bool(re.fullmatch(r"[0-9a-fA-F]{16}", m_val))
@@ -1188,7 +1199,7 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
                 saved["feature_mode"] = f_val
                 touched_keys.add("feature_mode")
             st_mut["defaults"] = saved
-            ga.save_state(st_mut)
+            ga.save_state(st_mut, target_sf)
             ga.save_env_file(st_mut)
             state = st_mut
         if touched_keys:

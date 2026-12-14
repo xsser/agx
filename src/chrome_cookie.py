@@ -560,6 +560,9 @@ def try_auto_refresh_from_chrome(state: dict[str, Any]) -> tuple[bool, str, dict
 
         browser = str(src.get("browser") or "chrome")
         prof_id = str(src.get("profile_id") or "") or None
+        prev_cookie_text = target_cookie_file.read_text(encoding="utf-8") if target_cookie_file.exists() else None
+        prev_state_text = target_state_file.read_text(encoding="utf-8") if target_state_file.exists() else None
+        refreshed = False
         try:
             sessions = scan_chrome_google_sessions(browser=browser, profile=prof_id)
             if not sessions and prof_id:
@@ -592,9 +595,22 @@ def try_auto_refresh_from_chrome(state: dict[str, Any]) -> tuple[bool, str, dict
                     for tk in ga._TRANSIENT_STATE_KEYS:
                         if tk in state and tk != "_refreshed_cookie":
                             new_state[tk] = state[tk]
+                    refreshed = True
                     return True, cand["cookie_str"], new_state
         except Exception:  # noqa: BLE001
             return False, "", state
+        finally:
+            if not refreshed:
+                if prev_cookie_text is not None:
+                    try:
+                        ga.write_secret_file(target_cookie_file, prev_cookie_text)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if prev_state_text is not None:
+                    try:
+                        ga.write_secret_file(target_state_file, prev_state_text)
+                    except Exception:  # noqa: BLE001
+                        pass
     return False, "", state
 
 
