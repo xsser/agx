@@ -507,7 +507,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                     cur["updated_at"] = _utc_now_iso()
                     _write_task_unlocked(tid, cur)
 
-        result = ga.stream_gemini_turn(
+        result = ga.stream_gemini_turn_with_failover(
             prompt_text,
             state,
             cookie_str,
@@ -729,10 +729,17 @@ def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
 
 def _load_auth_or_auto_refresh(*, sync_if_missing: bool = False) -> tuple[dict[str, Any], str]:
     """加载会话态与 Cookie；若缓存已标记掉线但绑定了本机 Chrome，后台无感刷新一次。"""
-    state = ga.load_state()
-    cookie_str = ga.load_cookie()
+    cookie_str, state = ga._load_initial_auth_with_pool()
     if sync_if_missing and cookie_str and not state.get("synced_at"):
-        state = ga.perform_sync(allow_unauth=False, quiet=True)
+        target_cf = Path(str(state["_cookie_file"])) if state.get("_cookie_file") else None
+        target_sf = Path(str(state["_state_file"])) if state.get("_state_file") else None
+        state = ga.perform_sync(
+            cookie_file=target_cf,
+            allow_unauth=False,
+            quiet=True,
+            state_file=target_sf,
+            write_env=(target_sf is None),
+        )
     if not state.get("logged_in"):
         try:
             import chrome_cookie as _cc

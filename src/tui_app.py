@@ -1213,13 +1213,15 @@ class GeminiTuiApp:
 
     def _reload_auth_if_changed(self) -> None:
         """检测外部是否更新了 cookie.txt / session_state.json（如另开终端执行 agx login）并热同步。"""
-        csig = vg._LiveRuntimeStore._safe_sig(ga.COOKIE_FILE)
+        cf = Path(str(self.state["_cookie_file"])) if self.state.get("_cookie_file") else ga.COOKIE_FILE
+        sf = Path(str(self.state["_state_file"])) if self.state.get("_state_file") else ga.STATE_FILE
+        csig = vg._LiveRuntimeStore._safe_sig(cf)
         if csig != self._cookie_sig:
-            self.cookie_str = ga.load_cookie()
+            self.cookie_str = ga.load_cookie(cf) if cf.exists() else ""
             self._cookie_sig = csig
-        ssig = vg._LiveRuntimeStore._safe_sig(ga.STATE_FILE)
+        ssig = vg._LiveRuntimeStore._safe_sig(sf)
         if ssig != self._state_sig:
-            disk_state = ga.load_state()
+            disk_state = ga.load_state(sf)
             if disk_state:
                 for k in (
                     "synced_at",
@@ -2616,16 +2618,10 @@ class GeminiTuiApp:
                 loop.call_soon_threadsafe(_apply_frame, snap)
 
         def _worker() -> dict[str, Any]:
-            attachments: list[dict[str, Any]] = []
-            eff_cookie = self.cookie_str
-            if image_files:
-                attachments = ga.upload_media_attachments(image_files, self.state, eff_cookie)
-                eff_cookie = ga.load_cookie() or eff_cookie
-                self.cookie_str = eff_cookie
-            return ga.stream_gemini_turn(
+            return ga.stream_gemini_turn_with_failover(
                 prompt_text,
                 self.state,
-                eff_cookie,
+                self.cookie_str,
                 model=self.model,
                 mode_id=self.mode_id or None,
                 effort=self.effort,
@@ -2638,7 +2634,7 @@ class GeminiTuiApp:
                 timeout=self.timeout,
                 allow_unauth=self.allow_unauth,
                 persist_conversation=True,
-                attachments=attachments or None,
+                media_items=image_files or None,
                 on_frame=_on_frame_bg,
                 cancel_event=cancel_event,
             )
@@ -3408,13 +3404,18 @@ class GeminiTuiApp:
 
     async def _async_sync(self) -> None:
         try:
+            target_cf = Path(str(self.state["_cookie_file"])) if self.state.get("_cookie_file") else None
+            target_sf = Path(str(self.state["_state_file"])) if self.state.get("_state_file") else None
             new_state = await asyncio.to_thread(
                 ga.perform_sync,
+                cookie_file=target_cf,
                 allow_unauth=self.allow_unauth,
                 quiet=True,
+                state_file=target_sf,
+                write_env=(target_sf is None),
             )
             self.state = new_state
-            self.cookie_str = ga.load_cookie()
+            self.cookie_str = ga.load_cookie(target_cf) if target_cf else ga.load_cookie()
             avail_cnt = len(self.state.get("available_models") or [])
             self.add_notice(
                 "同步成功",
@@ -3691,8 +3692,7 @@ class GeminiTuiApp:
 def run_tui(args: argparse.Namespace) -> int:
     """加载会话态并启动全屏交互 TUI（首次未登录时自动尝试连接本机 Chrome 会话）。"""
     pal = ga.get_palette(args)
-    cookie_str = ga.load_cookie()
-    state = ga.load_state()
+    cookie_str, state = ga._load_initial_auth_with_pool()
     if (not cookie_str or not state.get("logged_in")) and not getattr(args, "allow_unauth", False) and sys.stdin.isatty():
         try:
             import chrome_cookie as _cc
@@ -3706,7 +3706,14 @@ def run_tui(args: argparse.Namespace) -> int:
 
     if getattr(args, "auto_sync", False) or not state.get("synced_at"):
         if cookie_str or getattr(args, "allow_unauth", False):
-            state = ga.perform_sync(allow_unauth=bool(getattr(args, "allow_unauth", False)), palette=pal)
+            target_cf = Path(str(state["_cookie_file"])) if state.get("_cookie_file") else None
+            target_sf = Path(str(state["_state_file"])) if state.get("_state_file") else None
+            state = ga.perform_sync(
+                cookie_file=target_cf,
+                allow_unauth=bool(getattr(args, "allow_unauth", False)),
+                palette=pal,
+                state_file=target_sf,
+            )
             print("")
 
     if not state.get("logged_in") and not getattr(args, "allow_unauth", False):
