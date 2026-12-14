@@ -207,7 +207,7 @@ def _coerce_value(template_val: Any, raw_val: Any, dot_key: str) -> Any:
 def _validate_enum_constraints(dot_key: str, val_s: str) -> None:
     low = val_s.lower()
     if dot_key == "auth.browser":
-        allowed = ("auto", "chrome", "canary", "chromium", "brave", "edge", "arc")
+        allowed = ("auto", "chrome", "canary", "chromium", "brave", "edge", "arc", "browseros")
         if low not in allowed:
             raise ValueError(f"`auth.browser` 仅支持: {', '.join(allowed)}")
     elif dot_key == "auth.page_path":

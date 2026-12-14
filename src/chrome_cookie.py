@@ -69,6 +69,7 @@ MACOS_BROWSERS: dict[str, tuple[str, str, str]] = {
     "brave": ("~/Library/Application Support/BraveSoftware/Brave-Browser", "Brave Safe Storage", "Brave"),
     "edge": ("~/Library/Application Support/Microsoft Edge", "Microsoft Edge Safe Storage", "Microsoft Edge"),
     "arc": ("~/Library/Application Support/Arc/User Data", "Arc Safe Storage", "Arc"),
+    "browseros": ("~/Library/Application Support/BrowserClaw", "BrowserOS Safe Storage", "BrowserOS"),
 }
 
 LINUX_BROWSERS: dict[str, tuple[str, str]] = {
