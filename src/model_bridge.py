@@ -755,7 +755,32 @@ class StreamingToolCallParser:
 # ==============================================================================
 
 
-def _flatten_openai_content(content: Any) -> str:
+def _extract_openai_image_item(item: dict[str, Any], media_out: list[dict[str, Any]]) -> str:
+    raw_img = item.get("image_url")
+    url_val = ""
+    if isinstance(raw_img, dict):
+        url_val = str(raw_img.get("url") or "").strip()
+    elif isinstance(raw_img, str):
+        url_val = raw_img.strip()
+    if not url_val and isinstance(item.get("url"), str):
+        url_val = item["url"].strip()
+    if not url_val:
+        raise ProtocolApiError(
+            "openai",
+            400,
+            "invalid_request_error",
+            f"Image block '{item.get('type') or 'image_url'}' is missing a valid image URL or data URI.",
+        )
+    idx = len(media_out) + 1
+    try:
+        media = ga.resolve_image_source(url_val, filename=f"image_{idx}")
+    except ValueError as exc:
+        raise ProtocolApiError("openai", 400, "invalid_request_error", str(exc)) from exc
+    media_out.append(media)
+    return f"[Attached Image #{idx}: {media['filename']}]"
+
+
+def _flatten_openai_content(content: Any, *, media_out: list[dict[str, Any]] | None = None) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
@@ -771,12 +796,15 @@ def _flatten_openai_content(content: Any) -> str:
                     parts.append(item["text"])
                 elif btype == "refusal" and isinstance(item.get("refusal"), str):
                     parts.append(item["refusal"])
-                elif btype in ("image_url", "input_image", "input_audio", "file"):
+                elif btype in ("image_url", "input_image"):
+                    sink = media_out if media_out is not None else []
+                    parts.append(_extract_openai_image_item(item, sink))
+                elif btype in ("input_audio", "file", "input_file"):
                     raise ProtocolApiError(
                         "openai",
                         400,
                         "invalid_request_error",
-                        f"Content block type '{btype}' is not supported by the local BG3 text gateway.",
+                        f"Content block type '{btype}' is not supported by the local BG3 gateway.",
                     )
         return "".join(parts)
     if isinstance(content, dict) and isinstance(content.get("text"), str):
@@ -810,12 +838,13 @@ def compile_openai_chat_to_prompt(
 
     sys_parts: list[str] = []
     turns: list[tuple[str, str]] = []
+    media_items: list[dict[str, Any]] = []
 
     for msg in raw_msgs:
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "user").strip().lower()
-        text = _flatten_openai_content(msg.get("content"))
+        text = _flatten_openai_content(msg.get("content"), media_out=media_items)
 
         if role in ("system", "developer"):
             if text.strip():
@@ -942,6 +971,7 @@ def compile_openai_chat_to_prompt(
 
     return {
         "prompt": prompt,
+        "media_items": media_items,
         "effort": effort,
         "include_thoughts": include_reasoning,
         "stop_sequences": stop_sequences,
@@ -1000,6 +1030,8 @@ def compile_openai_responses_to_prompt(
                 })
             elif itype == "reasoning":
                 continue
+            elif itype in ("input_image", "image_url"):
+                messages.append({"role": "user", "content": [item]})
             else:
                 role = str(item.get("role") or "user").strip().lower()
                 messages.append({"role": role, "content": item.get("content", "")})
@@ -1040,7 +1072,25 @@ def compile_openai_responses_to_prompt(
     )
 
 
-def _flatten_anthropic_blocks_text(blocks: Any) -> str:
+def _extract_anthropic_image_block(blk: dict[str, Any], media_out: list[dict[str, Any]]) -> str:
+    src = blk.get("source") if isinstance(blk.get("source"), dict) else {}
+    stype = str(src.get("type") or "").strip().lower()
+    mime = str(src.get("media_type") or "").strip().lower()
+    idx = len(media_out) + 1
+    try:
+        if stype == "base64":
+            media = ga.decode_base64_image(str(src.get("data") or ""), mime_type=mime, filename=f"image_{idx}")
+        elif stype == "url":
+            media = ga.resolve_image_source(str(src.get("url") or ""), mime_type=mime, filename=f"image_{idx}")
+        else:
+            raise ValueError(f"Unsupported Anthropic image source type '{stype or 'unknown'}'.")
+    except ValueError as exc:
+        raise ProtocolApiError("anthropic", 400, "invalid_request_error", str(exc)) from exc
+    media_out.append(media)
+    return f"[Attached Image #{idx}: {media['filename']}]"
+
+
+def _flatten_anthropic_blocks_text(blocks: Any, *, media_out: list[dict[str, Any]] | None = None) -> str:
     if isinstance(blocks, str):
         return blocks
     if not isinstance(blocks, list):
@@ -1053,17 +1103,20 @@ def _flatten_anthropic_blocks_text(blocks: Any) -> str:
             btype = str(blk.get("type") or "text").strip().lower()
             if btype == "text" and isinstance(blk.get("text"), str):
                 out.append(blk["text"])
-            elif btype in ("image", "document"):
+            elif btype == "image":
+                sink = media_out if media_out is not None else []
+                out.append(_extract_anthropic_image_block(blk, sink))
+            elif btype == "document":
                 src = blk.get("source") if isinstance(blk.get("source"), dict) else {}
                 media = str(src.get("media_type") or "")
-                if btype == "document" and src.get("type") == "text" and isinstance(src.get("data"), str):
+                if src.get("type") == "text" and isinstance(src.get("data"), str):
                     out.append(src["data"])
                 else:
                     raise ProtocolApiError(
                         "anthropic",
                         400,
                         "invalid_request_error",
-                        f"Binary '{btype}' ({media or 'unknown'}) content blocks are not supported by the local BG3 text gateway.",
+                        f"Binary '{btype}' ({media or 'unknown'}) content blocks are not supported by the local BG3 gateway.",
                     )
     return "".join(out)
 
@@ -1088,12 +1141,13 @@ def compile_anthropic_messages_to_prompt(
     tools, tool_mode, forced_tool = normalize_anthropic_tools(body.get("tools"), body.get("tool_choice"))
     nonce = new_tool_call_nonce() if tools else ""
 
+    media_items: list[dict[str, Any]] = []
     sys_parts: list[str] = []
     raw_sys = body.get("system")
     if isinstance(raw_sys, str) and raw_sys.strip():
         sys_parts.append(raw_sys.strip())
     elif isinstance(raw_sys, list):
-        sys_txt = _flatten_anthropic_blocks_text(raw_sys).strip()
+        sys_txt = _flatten_anthropic_blocks_text(raw_sys, media_out=media_items).strip()
         if sys_txt:
             sys_parts.append(sys_txt)
 
@@ -1133,11 +1187,11 @@ def compile_anthropic_messages_to_prompt(
             elif btype == "tool_result":
                 tid = str(blk.get("tool_use_id") or "")
                 is_err = bool(blk.get("is_error"))
-                res_txt = _flatten_anthropic_blocks_text(blk.get("content"))
+                res_txt = _flatten_anthropic_blocks_text(blk.get("content"), media_out=media_items)
                 err_tag = " error=true" if is_err else ""
                 segs.append(f"[Tool Result id={tid}{err_tag}]\n{res_txt}")
             elif btype in ("image", "document"):
-                doc_txt = _flatten_anthropic_blocks_text([blk])
+                doc_txt = _flatten_anthropic_blocks_text([blk], media_out=media_items)
                 if doc_txt:
                     segs.append(doc_txt)
 
@@ -1188,6 +1242,7 @@ def compile_anthropic_messages_to_prompt(
 
     return {
         "prompt": prompt,
+        "media_items": media_items,
         "effort": effort,
         "include_thoughts": include_thinking_block,
         "stop_sequences": stop_sequences,
@@ -1249,6 +1304,8 @@ def build_opencode_provider_block(base_url: str, api_key: str, state: dict[str, 
             "name": f"agx · {disp}",
             "tool_call": True,
             "reasoning": True,
+            "attachment": True,
+            "modalities": {"input": ["text", "image"], "output": ["text"]},
             "limit": {
                 "context": 1048576,
                 "output": 65536,

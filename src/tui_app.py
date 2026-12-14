@@ -2480,11 +2480,15 @@ class GeminiTuiApp:
         self._reload_auth_if_changed()
 
         display_prompt = prompt_text
+        image_files: list[dict[str, Any]] = []
         try:
             prompt_text, attached_files = isup.expand_at_file_references(prompt_text)
-            if attached_files:
+            text_files = [x for x in attached_files if x.get("kind") != "image"]
+            image_files = [x for x in attached_files if x.get("kind") == "image"]
+            if text_files or image_files:
                 names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in attached_files)
-                self.flash(f"已内联本地文件: {names}", seconds=5.0)
+                label = "已附带本地文件/图片" if image_files else "已内联本地文件"
+                self.flash(f"{label}: {names}", seconds=5.0)
         except Exception as exc:  # noqa: BLE001
             self.add_notice("读取 @file 附件失败", [str(exc)], level="error")
             return
@@ -2525,7 +2529,7 @@ class GeminiTuiApp:
             self._loop = loop
         if self._spinner_task is None or self._spinner_task.done():
             self._spinner_task = loop.create_task(self._spinner_loop())
-        loop.create_task(self._run_turn_async(prompt_text, turn, self.active_cancel))
+        loop.create_task(self._run_turn_async(prompt_text, turn, self.active_cancel, image_files=image_files))
 
     async def _spinner_loop(self) -> None:
         try:
@@ -2542,6 +2546,8 @@ class GeminiTuiApp:
         prompt_text: str,
         turn: dict[str, Any],
         cancel_event: threading.Event,
+        *,
+        image_files: list[dict[str, Any]] | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
         turn_finished = False
@@ -2610,10 +2616,16 @@ class GeminiTuiApp:
                 loop.call_soon_threadsafe(_apply_frame, snap)
 
         def _worker() -> dict[str, Any]:
+            attachments: list[dict[str, Any]] = []
+            eff_cookie = self.cookie_str
+            if image_files:
+                attachments = ga.upload_media_attachments(image_files, self.state, eff_cookie)
+                eff_cookie = ga.load_cookie() or eff_cookie
+                self.cookie_str = eff_cookie
             return ga.stream_gemini_turn(
                 prompt_text,
                 self.state,
-                self.cookie_str,
+                eff_cookie,
                 model=self.model,
                 mode_id=self.mode_id or None,
                 effort=self.effort,
@@ -2626,6 +2638,7 @@ class GeminiTuiApp:
                 timeout=self.timeout,
                 allow_unauth=self.allow_unauth,
                 persist_conversation=True,
+                attachments=attachments or None,
                 on_frame=_on_frame_bg,
                 cancel_event=cancel_event,
             )

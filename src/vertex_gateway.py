@@ -568,8 +568,13 @@ def estimate_tokens(text: str) -> int:
     return max(1, cjk_count + (other_chars + 3) // 4)
 
 
-def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
-    """提取 Vertex AI Content.parts 中的文本，兼容 text/* inlineData，显式拒绝二进制媒体防静默丢失。"""
+def _extract_parts_text(
+    parts: Any,
+    *,
+    skip_thoughts: bool = True,
+    media_out: list[dict[str, Any]] | None = None,
+) -> str:
+    """提取 Vertex AI Content.parts 中的文本与图片媒体，兼容 text/* inlineData，显式拒绝非图片二进制媒体。"""
     if isinstance(parts, str):
         return parts
     if not isinstance(parts, list):
@@ -597,18 +602,40 @@ def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
                     raise VertexApiError(400, "INVALID_ARGUMENT", f"Invalid base64 in inlineData: {exc}") from exc
                 chunks.append(f"[Attached {mime}]\n{decoded}")
                 continue
+            if mime.startswith("image/") or not mime:
+                sink = media_out if media_out is not None else []
+                idx = len(sink) + 1
+                try:
+                    media = ga.decode_base64_image(b64_data, mime_type=mime, filename=f"image_{idx}")
+                except ValueError as exc:
+                    raise VertexApiError(400, "INVALID_ARGUMENT", str(exc)) from exc
+                sink.append(media)
+                chunks.append(f"[Attached Image #{idx}: {media['filename']}]")
+                continue
             raise VertexApiError(
                 400,
                 "INVALID_ARGUMENT",
                 f"Unsupported binary inlineData mimeType '{mime or 'unknown'}': "
-                "local BG3 gateway currently supports text parts and UTF-8 text/* inlineData only.",
+                "local BG3 gateway supports text parts, UTF-8 text/* inlineData, and image/* inlineData.",
             )
         file_data = part.get("fileData") or part.get("file_data")
         if isinstance(file_data, dict):
+            file_uri = str(file_data.get("fileUri") or file_data.get("file_uri") or "").strip()
+            mime = str(file_data.get("mimeType") or file_data.get("mime_type") or "").strip().lower()
+            if file_uri.lower().startswith(("data:image/", "https://")) and (not mime or mime.startswith("image/")):
+                sink = media_out if media_out is not None else []
+                idx = len(sink) + 1
+                try:
+                    media = ga.resolve_image_source(file_uri, mime_type=mime, filename=f"image_{idx}")
+                except ValueError as exc:
+                    raise VertexApiError(400, "INVALID_ARGUMENT", str(exc)) from exc
+                sink.append(media)
+                chunks.append(f"[Attached Image #{idx}: {media['filename']}]")
+                continue
             raise VertexApiError(
                 400,
                 "INVALID_ARGUMENT",
-                "fileData URI references are not supported by the local BG3 text gateway.",
+                "Only data:image/... or https:// image fileData URI references are supported by the local BG3 gateway.",
             )
         fn_call = part.get("functionCall") or part.get("function_call")
         if isinstance(fn_call, dict):
@@ -623,23 +650,24 @@ def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
     return "".join(chunks)
 
 
-def vertex_contents_to_prompt(
+def vertex_contents_to_prompt_and_media(
     body: dict[str, Any],
     *,
     tool_directive: str = "",
-) -> str:
-    """将 Vertex AI 请求体 (systemInstruction + contents + generationConfig + tools) 转换为发往 BG3 的提示词。"""
+) -> tuple[str, list[dict[str, Any]]]:
+    """将 Vertex AI 请求体转换为 (BG3 提示词, 待上传媒体列表)。"""
     if not isinstance(body, dict):
         raise VertexApiError(400, "INVALID_ARGUMENT", "Request body must be a JSON object.")
 
+    media_items: list[dict[str, Any]] = []
     sys_instr_obj = body.get("systemInstruction") or body.get("system_instruction")
     sys_text = ""
     if isinstance(sys_instr_obj, str):
         sys_text = sys_instr_obj.strip()
     elif isinstance(sys_instr_obj, dict):
-        sys_text = _extract_parts_text(sys_instr_obj.get("parts"), skip_thoughts=True).strip()
+        sys_text = _extract_parts_text(sys_instr_obj.get("parts"), skip_thoughts=True, media_out=media_items).strip()
     elif isinstance(sys_instr_obj, list):
-        sys_text = _extract_parts_text(sys_instr_obj, skip_thoughts=True).strip()
+        sys_text = _extract_parts_text(sys_instr_obj, skip_thoughts=True, media_out=media_items).strip()
 
     raw_contents = body.get("contents")
     if isinstance(raw_contents, dict):
@@ -665,7 +693,7 @@ def vertex_contents_to_prompt(
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "user").strip().lower()
-        text = _extract_parts_text(item.get("parts"), skip_thoughts=True)
+        text = _extract_parts_text(item.get("parts"), skip_thoughts=True, media_out=media_items)
         if text:
             turns.append((role, text))
 
@@ -701,7 +729,7 @@ def vertex_contents_to_prompt(
     full_sys = "\n\n".join(part for part in (sys_text, *extra_directives) if part)
 
     if len(turns) == 1 and turns[0][0] == "user" and not full_sys:
-        return turns[0][1]
+        return turns[0][1], media_items
 
     sections: list[str] = []
     if full_sys:
@@ -712,7 +740,16 @@ def vertex_contents_to_prompt(
         for role, text in turns:
             role_label = "User" if role == "user" else ("Model" if role in ("model", "assistant") else role.capitalize())
             sections.append(f"[{role_label}]\n{text}")
-    return "\n\n".join(sections)
+    return "\n\n".join(sections), media_items
+
+
+def vertex_contents_to_prompt(
+    body: dict[str, Any],
+    *,
+    tool_directive: str = "",
+) -> str:
+    """将 Vertex AI 请求体 (systemInstruction + contents + generationConfig + tools) 转换为发往 BG3 的提示词。"""
+    return vertex_contents_to_prompt_and_media(body, tool_directive=tool_directive)[0]
 
 
 def extract_vertex_thinking_options(
@@ -1281,7 +1318,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             )
 
     def _read_json_body(self) -> dict[str, Any]:
-        max_bytes = 20 * 1024 * 1024  # 20 MB 防护上限
+        max_bytes = 64 * 1024 * 1024  # 64 MB 防护上限（兼容多张 Base64 图片）
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             chunks: list[bytes] = []
@@ -1300,7 +1337,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     break
                 total += size
                 if total > max_bytes:
-                    raise VertexApiError(413, "INVALID_ARGUMENT", "Request body exceeds 20 MB limit.")
+                    raise VertexApiError(413, "INVALID_ARGUMENT", "Request body exceeds 64 MB limit.")
                 chunks.append(self.rfile.read(size))
                 self.rfile.read(2)  # CRLF
             raw_bytes = b"".join(chunks)
@@ -1649,7 +1686,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         tool_directive = mb.build_tool_protocol_directive(
             v_tools, nonce=tool_nonce, mode=v_tool_mode, forced_name=v_forced_tool
         )
-        prompt = vertex_contents_to_prompt(body, tool_directive=tool_directive)
+        prompt, media_items = vertex_contents_to_prompt_and_media(body, tool_directive=tool_directive)
         default_effort = inferred_effort or self.server.default_effort or str(cfg.get("default_effort") or "")
         header_effort = (self.headers.get("x-agx-effort") or "").strip()
         effort, include_thoughts = extract_vertex_thinking_options(
@@ -1664,6 +1701,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "mode_id": mode_id or None,
             "canonical_model": canonical_model,
             "prompt": prompt,
+            "media_items": media_items,
             "effort": effort,
             "include_thoughts": include_thoughts,
             "transport": transport,
@@ -1673,6 +1711,44 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "tool_nonce": tool_nonce,
             "allowed_tool_names": {t["name"] for t in v_tools},
         }
+
+    def _upload_prep_attachments(
+        self,
+        prep: dict[str, Any],
+        state: dict[str, Any],
+        cookie_str: str,
+        *,
+        protocol: str = "vertex",
+    ) -> tuple[list[dict[str, Any]], str]:
+        media_items = prep.get("media_items") or []
+        if not media_items:
+            return [], cookie_str
+        if not cookie_str:
+            msg = "Gemini Agent backend is not logged in. Run `agx login` first."
+            if protocol in ("openai", "anthropic"):
+                raise mb.ProtocolApiError(protocol, 401, "authentication_error", msg)
+            raise VertexApiError(401, "UNAUTHENTICATED", msg)
+        try:
+            attachments = ga.upload_media_attachments(
+                media_items,
+                state,
+                cookie_str,
+                timeout=min(60, max(15, int(self.server.upstream_timeout))),
+            )
+            eff_cookie = ga.load_cookie() or cookie_str
+            return attachments, eff_cookie
+        except ga.ScottyUploadError as exc:
+            if exc.status_code in (401, 403):
+                if protocol in ("openai", "anthropic"):
+                    raise mb.ProtocolApiError(protocol, 401, "authentication_error", str(exc)) from exc
+                raise VertexApiError(401, "UNAUTHENTICATED", str(exc)) from exc
+            if protocol in ("openai", "anthropic"):
+                raise mb.ProtocolApiError(protocol, 502, "api_error", str(exc)) from exc
+            raise VertexApiError(502, "UNAVAILABLE", str(exc)) from exc
+        except ValueError as exc:
+            if protocol in ("openai", "anthropic"):
+                raise mb.ProtocolApiError(protocol, 400, "invalid_request_error", str(exc)) from exc
+            raise VertexApiError(400, "INVALID_ARGUMENT", str(exc)) from exc
 
     @staticmethod
     def _upstream_failed(result: dict[str, Any]) -> bool:
@@ -1696,6 +1772,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         cookie_str: str,
     ) -> int:
         prep = self._prepare_upstream_turn(route, body, cfg, state, cookie_str)
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="vertex")
         create_time = _utc_iso_now()
         result = ga.stream_gemini_turn(
             prep["prompt"],
@@ -1710,6 +1787,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             timeout=self.server.upstream_timeout,
             allow_unauth=self.server.allow_unauth_upstream,
             persist_conversation=False,
+            attachments=attachments or None,
         )
         if self._upstream_failed(result):
             raise map_upstream_error_to_vertex(result)
@@ -1769,6 +1847,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         sse: bool,
     ) -> int:
         prep = self._prepare_upstream_turn(route, body, cfg, state, cookie_str)
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="vertex")
         create_time = _utc_iso_now()
         response_id = f"ga_{uuid.uuid4().hex[:16]}"
         use_chunked = self.request_version >= "HTTP/1.1"
@@ -1865,6 +1944,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             timeout=self.server.upstream_timeout,
             allow_unauth=self.server.allow_unauth_upstream,
             persist_conversation=False,
+            attachments=attachments or None,
             on_frame=_on_frame,
             cancel_event=cancel_event,
         )
@@ -2006,6 +2086,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         prep = self._prepare_compat_protocol_turn(
             "openai", mb.compile_openai_chat_to_prompt, body, cfg, state, cookie_str
         )
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="openai")
         chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created_ts = int(time.time())
         canonical_model = prep["canonical_model"]
@@ -2024,6 +2105,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 timeout=self.server.upstream_timeout,
                 allow_unauth=self.server.allow_unauth_upstream,
                 persist_conversation=False,
+                attachments=attachments or None,
             )
             if self._upstream_failed(result):
                 raise map_upstream_error_to_vertex(result)
@@ -2188,6 +2270,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             timeout=self.server.upstream_timeout,
             allow_unauth=self.server.allow_unauth_upstream,
             persist_conversation=False,
+            attachments=attachments or None,
             on_frame=_on_frame,
             cancel_event=cancel_event,
         )
@@ -2313,6 +2396,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         prep = self._prepare_compat_protocol_turn(
             "openai", mb.compile_openai_responses_to_prompt, body, cfg, state, cookie_str
         )
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="openai")
         resp_id = f"resp_{uuid.uuid4().hex[:24]}"
         created_ts = int(time.time())
         canonical_model = prep["canonical_model"]
@@ -2384,6 +2468,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 timeout=self.server.upstream_timeout,
                 allow_unauth=self.server.allow_unauth_upstream,
                 persist_conversation=False,
+                attachments=attachments or None,
             )
             if self._upstream_failed(result):
                 raise map_upstream_error_to_vertex(result)
@@ -2566,6 +2651,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             timeout=self.server.upstream_timeout,
             allow_unauth=self.server.allow_unauth_upstream,
             persist_conversation=False,
+            attachments=attachments or None,
             on_frame=_on_frame,
             cancel_event=cancel_event,
         )
@@ -2674,6 +2760,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         prep = self._prepare_compat_protocol_turn(
             "anthropic", mb.compile_anthropic_messages_to_prompt, body, cfg, state, cookie_str
         )
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="anthropic")
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         canonical_model = prep["canonical_model"]
         input_toks = estimate_tokens(prep["prompt"])
@@ -2692,6 +2779,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 timeout=self.server.upstream_timeout,
                 allow_unauth=self.server.allow_unauth_upstream,
                 persist_conversation=False,
+                attachments=attachments or None,
             )
             if self._upstream_failed(result):
                 raise map_upstream_error_to_vertex(result)
@@ -2932,6 +3020,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             timeout=self.server.upstream_timeout,
             allow_unauth=self.server.allow_unauth_upstream,
             persist_conversation=False,
+            attachments=attachments or None,
             on_frame=_on_frame,
             cancel_event=cancel_event,
         )
