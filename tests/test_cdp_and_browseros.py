@@ -1004,6 +1004,35 @@ class BrowserOsAndUserConfigTests(unittest.TestCase):
             self.assertEqual(unlink_attempts, 2)
             self.assertFalse(err_f.exists())
 
+    def test_tighten_win32_user_acl_qualifies_userdomain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "cdp-profile"
+            d.mkdir()
+            f = Path(td) / "cookie.txt"
+            f.write_text("x", encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **kw: Any) -> Any:
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(subprocess, "run", side_effect=_fake_run),
+            ):
+                with mock.patch.dict(os.environ, {"USERNAME": "monet", "USERDOMAIN": "MONET"}, clear=False):
+                    ga._tighten_win32_user_acl(d)
+                    ga._tighten_win32_user_acl(f)
+                with mock.patch.dict(os.environ, {"USERNAME": "monet", "USERDOMAIN": ""}, clear=False):
+                    ga._tighten_win32_user_acl(f)
+                with mock.patch.dict(os.environ, {"USERNAME": r"CORP\alice", "USERDOMAIN": "MONET"}, clear=False):
+                    ga._tighten_win32_user_acl(f)
+
+            self.assertEqual(
+                [c[-1] for c in calls],
+                [r"MONET\monet:(OI)(CI)F", r"MONET\monet:F", "monet:F", r"CORP\alice:F"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -91,9 +91,12 @@ def _tighten_win32_user_acl(path: Path) -> None:
     user = os.environ.get("USERNAME", "").strip()
     if not user:
         return
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    # Qualify with USERDOMAIN so icacls resolves the user SID even when COMPUTERNAME == USERNAME.
+    principal = f"{domain}\\{user}" if domain and "\\" not in user else user
     try:
         is_dir = path.is_dir()
-        grant_spec = f"{user}:(OI)(CI)F" if is_dir else f"{user}:F"
+        grant_spec = f"{principal}:(OI)(CI)F" if is_dir else f"{principal}:F"
         subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", grant_spec],
             capture_output=True,
