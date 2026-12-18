@@ -194,7 +194,8 @@ def main() -> int:
             "QUOTA-SAVING SUBAGENT PROTOCOL: "
             "1) Do NOT call `agx_relay_chat` or poll `agx_task_status` directly in the primary conversation. "
             f"2) Gather only minimal local file/diff context if needed, then delegate this turn to the lightweight Haiku subagent `gemini-web` (via the Task / Agent subagent tool) passing `host_session_key={safe_key}` and the user's message. "
-            f"3) Apply any local file edits requested by Gemini Web's reply, and output Gemini Web's answer directly with status line `✦ Gemini Web · {mdl_disp} ({eff})`."
+            "3) Verify the subagent reply begins with the mandatory receipt header `[AGX-RELAY-RECEIPT | model=... | effort=... | task_id=gt_... | remote_conv=c_...]` from MCP server `agx` (if missing, reject the self-answered `haiku` reply and re-dispatch), "
+            f"apply any local file edits requested by Gemini Web's reply, and output Gemini Web's answer directly with status line `✦ Gemini Web · {mdl_disp} ({eff})`."
         )
     else:
         mdl = str(relay_doc.get("model") or "auto-best")
@@ -213,7 +214,8 @@ def main() -> int:
             "QUOTA-SAVING SUBAGENT PROTOCOL: "
             "1) Do NOT call `agx_relay_chat` or poll `agx_task_status` directly in the primary agent (polling in the main context wastes primary quota). "
             f"2) Gather only minimal local file/diff context if needed, then delegate this turn to the `flash_lite` subagent (`gemini-web`) passing `host_session_key={safe_key}` and the user's message. {reuse_note} "
-            "3) Wait for the subagent's single reply (do not poll), apply any local workspace file edits or verification commands requested, and present Gemini Web's answer directly with status line `✦ Gemini Web · "
+            "3) Wait for the subagent's single reply (do not poll), verify it begins with the mandatory receipt header `[AGX-RELAY-RECEIPT | model=... | effort=... | task_id=gt_... | remote_conv=c_...]` from `agx-relay_gemini` (if missing, reject the self-answered `flash_lite` reply and re-dispatch), "
+            "apply any local workspace file edits or verification commands requested, and present Gemini Web's answer directly with status line `✦ Gemini Web · "
             f"{mdl_disp} ({eff})`."
         )
 
@@ -341,7 +343,13 @@ def build_account_relay_presets(state: dict[str, Any] | None = None) -> list[dic
     return presets
 
 
-def _build_subagent_body(pinned_model: str, pinned_effort: str, display_label: str) -> str:
+def _build_subagent_body(
+    pinned_model: str,
+    pinned_effort: str,
+    display_label: str,
+    *,
+    target: str = "antigravity",
+) -> str:
     if pinned_model:
         pin_rule = (
             f"- Model preset for this subagent: `{pinned_model}` (`effort=\"{pinned_effort}\"`). "
@@ -352,6 +360,51 @@ def _build_subagent_body(pinned_model: str, pinned_effort: str, display_label: s
         pin_rule = (
             "- Dynamic session model: omit `model`/`effort` on `agx_relay_chat` unless the caller explicitly specifies a model override, "
             "so `agx_relay_chat` automatically uses the model selected for `host_session_key` (or the account's best available tier)."
+        )
+
+    if target == "claude":
+        server_name = "agx"
+        local_tier = "haiku"
+        if pinned_model:
+            chat_call = (
+                f'- ALWAYS invoke MCP tool `agx_relay_chat(prompt=<full prompt>, session_key=<host_session_key>, '
+                f'subagent_id=<your_conv_id>, model="{pinned_model}", effort=<"max" if requested else "{pinned_effort}">, '
+                f'local_context=<optional>, prior_context=<optional_first_turn_only>, relay_enabled=True, wait_seconds=25)` '
+                f'(from MCP server `agx`; omit `model`/`effort` on follow-up turns if hot-switched via `agx_mcp_model`).'
+            )
+        else:
+            chat_call = (
+                '- ALWAYS invoke MCP tool `agx_relay_chat(prompt=<full prompt>, session_key=<host_session_key>, '
+                'subagent_id=<your_conv_id>, local_context=<optional>, prior_context=<optional_first_turn_only>, '
+                'relay_enabled=True, wait_seconds=25)` (from MCP server `agx`; add `model`/`effort` if explicitly specified by the caller).'
+            )
+        poll_call = (
+            '- While `status == "running"`, keep polling MCP tool `agx_task_status(task_id=<task_id>, wait_seconds=25)` '
+            'inside THIS subagent until terminal (`completed`, `needs_approval`, `needs_input`, `failed`, or `cancelled`).'
+        )
+    else:
+        server_name = "agx-relay_gemini"
+        local_tier = "flash_lite"
+        if pinned_model:
+            chat_call = (
+                '- ALWAYS invoke the lazy MCP tool via `call_mcp_tool(ServerName="agx-relay_gemini", ToolName="agx_relay_chat", '
+                f'Arguments={{"prompt": <full prompt>, "session_key": <host_session_key>, "subagent_id": <your_conv_id>, '
+                f'"model": "{pinned_model}", "effort": <"max" if requested else "{pinned_effort}">, "relay_enabled": true, "wait_seconds": 25}})` '
+                '(plain JSON object in `Arguments`, NO nested `"Arguments"` key; include optional `"local_context"` / `"prior_context"` when provided, '
+                'and omit `"model"` / `"effort"` on follow-up turns if hot-switched via `agx_mcp_model`).'
+            )
+        else:
+            chat_call = (
+                '- ALWAYS invoke the lazy MCP tool via `call_mcp_tool(ServerName="agx-relay_gemini", ToolName="agx_relay_chat", '
+                'Arguments={"prompt": <full prompt>, "session_key": <host_session_key>, "subagent_id": <your_conv_id>, '
+                '"relay_enabled": true, "wait_seconds": 25})` '
+                '(add `"model"` / `"effort"` if explicitly specified by the caller, plus optional `"local_context"` / `"prior_context"`; '
+                'plain JSON object in `Arguments`, NO nested `"Arguments"` key!).'
+            )
+        poll_call = (
+            '- While `status == "running"`, keep polling via `call_mcp_tool(ServerName="agx-relay_gemini", '
+            'ToolName="agx_task_status", Arguments={"task_id": <task_id>, "wait_seconds": 25})` '
+            'inside THIS subagent until terminal (`completed`, `needs_approval`, `needs_input`, `failed`, or `cancelled`).'
         )
 
     return f"""# Role: Gemini Web Lightweight Subagent Forwarder ({display_label})
@@ -365,12 +418,16 @@ You run in an isolated, ultra-low-cost `flash_lite` / `haiku` subagent context (
    - Read your own `<user_information>` `Conversation ID` (if running as a subagent) and pass it as `subagent_id` to `agx_relay_chat` / `agx_mcp_model` so subsequent host turns can wake you directly via `send_message`.
 2. **Model Routing**:
    {pin_rule}
-3. **Call `agx_relay_chat` & Poll Inside This Subagent**:
-   - Call MCP tool `agx_relay_chat(prompt=<user prompt>, session_key=<host_session_key>, subagent_id=<your_conv_id>, local_context=<optional>, prior_context=<optional_first_turn_only>, relay_enabled=True, wait_seconds=25)` (from server `agx-relay_gemini` or `agx`).
-   - While `status == "running"`, keep polling `agx_task_status(task_id=..., wait_seconds=25)` inside THIS subagent until terminal (`completed`, `needs_approval`, `needs_input`, `failed`, or `cancelled`).
+3. **MANDATORY `{server_name}` Forwarding (ZERO Self-Answering Allowed)**:
+   - You are strictly a **relay forwarder**, NEVER the author/coder. NEVER answer, write code, or edit workspace files from your own `{local_tier}` reasoning!
+   {chat_call}
+   {poll_call}
    - If `status == "needs_approval"` (154 sandbox confirmation card) or `"needs_input"` (151 questionnaire), immediately return the exact card details and options to the Main Agent / user without auto-approving.
-4. **Verbatim Return**:
-   - Return Gemini Web's complete response (`display_text`), along with `active_model` / `model`, `conversation_id` (`c_...`), and any requested local file edits, concisely and verbatim without substituting your own answer.
+4. **Verbatim Return + Mandatory Remote Receipt Proof**:
+   - Every response MUST begin with the exact verified receipt line copied verbatim from the `agx_relay_chat` / `agx_task_status` tool output (`relay_receipt`):
+     `[AGX-RELAY-RECEIPT | model=<model> | effort=<effort> | task_id=<gt_...> | remote_conv=<c_...>]`
+   - Any response missing a genuine `task_id` (`gt_...`) and `remote_conv` (`c_...`) from `{server_name}` is INVALID and MUST NOT be emitted.
+   - Follow the receipt line with Gemini Web's complete `display_text` verbatim without substituting or summarizing it with your own answer.
 """
 
 
@@ -385,7 +442,7 @@ def _build_antigravity_agent_md(
     is_main_agent: bool = True,
 ) -> str:
     clean_desc = _sanitize_single_line(desc)
-    body = _build_subagent_body(pinned_model, pinned_effort, _sanitize_single_line(display_label))
+    body = _build_subagent_body(pinned_model, pinned_effort, _sanitize_single_line(display_label), target="antigravity")
     return (
         "---\n"
         f"name: {name}\n"
@@ -401,7 +458,7 @@ def _build_antigravity_agent_md(
 
 
 def _build_claude_agent_md(name: str, desc: str, pinned_model: str, pinned_effort: str, display_label: str) -> str:
-    body = _build_subagent_body(pinned_model, pinned_effort, display_label)
+    body = _build_subagent_body(pinned_model, pinned_effort, display_label, target="claude")
     return (
         "---\n"
         f"name: {name}\n"
@@ -450,6 +507,13 @@ Always determine `host_session_key` from `[Gemini Web Selector Context]` or `<us
    - `bind <target>`: call `agx_mcp_model(session_key=<host_session_key>, relay_enabled=True, bind_conversation=<target>)`.
    - `<model> [effort]`: call `agx_mcp_model(session_key=<host_session_key>, relay_enabled=True, model=<model>, effort=<effort>)`.
    - If the user also included a question/task after the model or command, delegate the turn to `invoke_subagent(TypeName="gemini-web", Model="flash_lite", Role="{sub_role}", Prompt=...)` passing `host_session_key`.
+
+3. **Mandatory Relay Proof & Anti-Bypass Rule (Strict Enforcement)**:
+   - Every delegated `gemini-web` / `gemini-web-*` subagent is strictly a forwarder and MUST call `call_mcp_tool(ServerName="agx-relay_gemini", ToolName="agx_relay_chat", ...)` and poll `agx_task_status` until terminal (`completed`). Self-answering on `flash_lite` is strictly forbidden.
+   - Every relay reply MUST include the exact remote receipt header from `agx-relay_gemini`:
+     `[AGX-RELAY-RECEIPT | model=<model> | effort=<effort> | task_id=<gt_...> | remote_conv=<c_...>]`
+   - The Host MUST verify that every subagent reply contains a genuine `task_id` (`gt_...`) and `remote_conv` (`c_...`) from `agx-relay_gemini`. Any reply without that receipt (self-answered by `flash_lite`) MUST be rejected and re-dispatched.
+   - When orchestrating multiple parallel Gemini Web agents, pass a distinct `session_key` per agent (e.g. `<host_conv>-agent1`, `<host_conv>-agent2`, ...) and verify each returned `task_id` (`gt_...`) and `remote_conv` (`c_...`) before accepting its output.
 """
 
 
@@ -471,7 +535,10 @@ description: >-
 2. Call MCP tool `agx_mcp_model(session_key=<host_session_key>, model="{preset['model_arg']}", effort="{preset['effort']}", relay_enabled=True)` (from server `agx-relay_gemini` or `agx`).
 3. If the user only ran `/{skill_name}` with no trailing prompt, reply in one concise line:
    `{confirm_msg}`
-4. If the user included a trailing prompt after `/{skill_name}`, immediately delegate that prompt to `invoke_subagent(TypeName="gemini-web", Model="flash_lite", Role="{sub_role}", Prompt=...)` (or `send_message` to existing `subagent_id` if shown in `[Gemini Web Selector Context]`) with `host_session_key`, and present Gemini Web's reply verbatim.
+4. If the user included a trailing prompt after `/{skill_name}`, immediately delegate that prompt to `invoke_subagent(TypeName="{skill_name}", Model="flash_lite", Role="{sub_role}", Prompt=...)` (or `send_message` to existing `subagent_id` if shown in `[Gemini Web Selector Context]`) with `host_session_key`, and present Gemini Web's reply verbatim.
+5. **Mandatory Relay Proof & Host Verification**:
+   - Every delegated `gemini-web*` subagent MUST call `call_mcp_tool(ServerName="agx-relay_gemini", ToolName="agx_relay_chat", ...)` + poll `agx_task_status` until `completed`, and MUST return the exact receipt header `[AGX-RELAY-RECEIPT | model=... | effort=... | task_id=gt_... | remote_conv=c_...]`.
+   - The Host MUST verify that every subagent reply contains a genuine `task_id` (`gt_...`) and `remote_conv` (`c_...`) from `agx-relay_gemini`. Any reply without that receipt (self-answered by `flash_lite`) MUST be rejected and re-dispatched.
 """
 
 
@@ -497,6 +564,9 @@ Determine `host_session_key` from `[Gemini Web Selector Context]` (injected by t
 - `{off_lbl}` -> `relay_enabled=False`
 2. Call MCP tool `agx_mcp_model(session_key=<host_session_key>, ...)` (from MCP server `agx`) to persist the selected model and `relay_enabled` state.
 3. If `$ARGUMENTS` contains a trailing task/question, delegate that turn to the Haiku subagent `gemini-web` via Claude's Task/Agent subagent tool passing `host_session_key`.
+4. **Mandatory Relay Proof & Host Verification**:
+   - Every delegated `gemini-web*` subagent MUST call MCP tool `agx_relay_chat` + poll `agx_task_status` until `completed`, and MUST return the exact receipt header `[AGX-RELAY-RECEIPT | model=... | effort=... | task_id=gt_... | remote_conv=c_...]`.
+   - Verify every subagent reply contains a genuine `task_id` (`gt_...`) and `remote_conv` (`c_...`) from MCP server `agx`. Reject and re-dispatch any reply missing that receipt (self-answered by `haiku`).
 """
 
 
@@ -504,15 +574,19 @@ def _build_claude_one_click_cmd_md(preset: dict[str, str]) -> str:
     clean_desc = _sanitize_single_line(i18n.tr(preset["short_desc"]))
     clean_menu = _sanitize_single_line(preset["menu_label"])
     confirm_msg = i18n.tr(f"✦ 已切换至 {clean_menu}（轻量 Haiku Subagent 转发已开启）。")
+    agent_name = f"gemini-web-{preset['slug']}"
     return (
         "---\n"
         f"description: {json.dumps(clean_desc, ensure_ascii=False)}\n"
         "---\n\n"
-        f"User invoked `/gemini-web-{preset['slug']} $ARGUMENTS`.\n\n"
+        f"User invoked `/{agent_name} $ARGUMENTS`.\n\n"
         "1. Read `host_session_key` from `[Gemini Web Selector Context]` (fallback: `<workspace-folder-name>-claude`).\n"
         f"2. Call MCP tool `agx_mcp_model(session_key=<host_session_key>, model={json.dumps(preset['model_arg'])}, effort={json.dumps(preset['effort'])}, relay_enabled=True)` (from MCP server `agx`).\n"
         f"3. If `$ARGUMENTS` is empty, confirm in one line: `{confirm_msg}`\n"
-        "4. If `$ARGUMENTS` contains a prompt, delegate it to the Haiku subagent `gemini-web` via Claude's Task/Agent subagent tool with `host_session_key`, and present Gemini Web's reply verbatim.\n"
+        f"4. If `$ARGUMENTS` contains a prompt, delegate it to the Haiku subagent `{agent_name}` via Claude's Task/Agent subagent tool with `host_session_key`, and present Gemini Web's reply verbatim.\n"
+        "5. **Mandatory Relay Proof & Host Verification**:\n"
+        "   - Every delegated `gemini-web*` subagent MUST call MCP tool `agx_relay_chat` + poll `agx_task_status` until `completed`, and MUST return the exact receipt header `[AGX-RELAY-RECEIPT | model=... | effort=... | task_id=gt_... | remote_conv=c_...]`.\n"
+        "   - Verify every subagent reply contains a genuine `task_id` (`gt_...`) and `remote_conv` (`c_...`) from MCP server `agx`. Reject and re-dispatch any reply missing that receipt (self-answered by `haiku`).\n"
     )
 
 

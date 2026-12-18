@@ -783,15 +783,25 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         trunc_note = i18n.tr(f"... (共 {len(disp)} 字符，已截断；可用 agx_conversation_read 或调大 max_text_chars 查看)")
         disp = disp[:max_text_chars] + "\n" + trunc_note
         truncated = True
+    pending_req = task.get("pending_request") or {}
+    tid_val = str(task.get("task_id") or "")
+    conv_val = str(task.get("conversation_id") or "")
+    model_val = str(task.get("model_actual") or pending_req.get("model") or "")
+    effort_val = str(pending_req.get("effort") or task.get("thinking_level_actual") or "")
     view: dict[str, Any] = {
         "task_id": task.get("task_id"),
         "status": status,
-        "conversation_id": task.get("conversation_id") or "",
+        "conversation_id": conv_val,
         "parent_request_id": task.get("parent_request_id") or "",
         "parent_response_id": task.get("parent_response_id") or "",
-        "model": task.get("model_actual") or (task.get("pending_request") or {}).get("model") or "",
+        "model": model_val,
+        "effort": effort_val,
         "thinking_level": task.get("thinking_level_actual") or "",
-        "feature_mode": task.get("feature_mode_actual") or (task.get("pending_request") or {}).get("feature_mode") or "",
+        "feature_mode": task.get("feature_mode_actual") or pending_req.get("feature_mode") or "",
+        "relay_receipt": (
+            f"[AGX-RELAY-RECEIPT | model={model_val or 'unknown'} | effort={effort_val or 'auto'} | "
+            f"task_id={tid_val} | remote_conv={conv_val or 'pending'}]"
+        ),
         "elapsed": task.get("elapsed", 0.0),
         "telemetry": task.get("telemetry") or {},
         "round_count": len(task.get("rounds") or []),
