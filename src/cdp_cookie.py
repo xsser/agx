@@ -340,7 +340,7 @@ def _wait_for_devtools_active_port(
                 return _parse_devtools_active_port(content)
             except (OSError, ValueError) as exc:
                 last_err = exc
-        if proc.poll() is not None:
+        if proc.poll() is not None and not (sys.platform == "win32" and proc.returncode == 0):
             err_tail = _read_cdp_stderr_tail(profile_dir)
             reason_suffix = f" [stderr: {err_tail}]" if err_tail else "（可能同一 Profile 已被其他浏览器占用）"
             raise RuntimeError(
@@ -395,7 +395,7 @@ def _discover_page_ws_url(
     tried_new = False
 
     while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
+        if proc is not None and proc.poll() is not None and not (sys.platform == "win32" and proc.returncode == 0):
             raise RuntimeError(i18n.tr("CDP 浏览器进程在页面目标就绪前已退出。"))
         try:
             list_req = urllib.request.Request(f"http://127.0.0.1:{port}/json/list", method="GET")
@@ -1098,7 +1098,7 @@ def _poll_cookies_until_ready(
     poll_interval = 0.25 if headless else 0.5
 
     while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
+        if proc is not None and proc.poll() is not None and not (sys.platform == "win32" and proc.returncode == 0):
             raise RuntimeError(i18n.tr("浏览器窗口已关闭，中止 CDP 会话采集。"))
 
         rem = max(0.5, min(8.0, deadline - time.monotonic()))

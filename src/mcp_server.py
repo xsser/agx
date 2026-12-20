@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import atexit
+import codecs
+import concurrent.futures
 import copy
 import datetime
 try:
@@ -22,18 +25,24 @@ try:
 except ImportError:  # Windows: POSIX-only module
     import agx_fcntl_win as fcntl  # type: ignore[no-redef]
 import hashlib
+import http.client
 import json
 import os
 import re
 import signal
+import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
 import traceback
+import urllib.parse
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import account_pool as ap
 import agx_cli as ga
@@ -49,7 +58,520 @@ TASK_TTL_SECONDS = 7 * 86400
 RELAY_TTL_SECONDS = 30 * 86400
 MAX_TIMEOUT_SECONDS = 3600
 MIN_TIMEOUT_SECONDS = 30
-MAX_WAIT_SECONDS = 25.0
+# Antigravity and most MCP clients default to a 60s tools/call timeout unless overridden.
+# Default to 45s (~15s safety margin below 60s); hosts with >=120s timeout may set
+# AGX_MCP_MAX_WAIT_SECONDS up to 90.0.
+DEFAULT_MAX_WAIT_SECONDS = 45.0
+HARD_MAX_WAIT_SECONDS = 90.0
+MAX_WAIT_SECONDS = DEFAULT_MAX_WAIT_SECONDS
+PROACTIVE_CDP_REFRESH_INTERVAL_SECONDS = 16 * 60
+_HTTP_POOL_MAX_PER_HOST = 4
+_HTTP_POOL_IDLE_TTL_SECONDS = 90.0
+
+
+def _get_max_wait_seconds() -> float:
+    raw = os.environ.get("AGX_MCP_MAX_WAIT_SECONDS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            return max(5.0, min(val, HARD_MAX_WAIT_SECONDS))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_WAIT_SECONDS
+
+
+def _get_cdp_refresh_interval_seconds() -> float:
+    raw = os.environ.get("AGX_MCP_CDP_REFRESH_INTERVAL_SECONDS", "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return float(PROACTIVE_CDP_REFRESH_INTERVAL_SECONDS)
+
+
+# ---------------------------------------------------------------------------
+# In-process persistent worker pool, HTTPS keep-alive pool & CDP refresh
+# ---------------------------------------------------------------------------
+
+_SHUTDOWN_EVENT = threading.Event()
+_RUNTIME_LOCK = threading.Lock()
+_RUNTIME_ACTIVE = False
+_WORKER_POOL_LOCK = threading.Lock()
+_WORKER_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_INPROC_TASKS_LOCK = threading.Lock()
+_INPROC_TASKS: dict[str, dict[str, Any]] = {}
+_AUTH_REFRESH_LOCK = threading.Lock()
+_CDP_REFRESH_LOCK = threading.Lock()
+_CDP_REFRESH_THREAD: threading.Thread | None = None
+_ORIG_STREAM_HTTP_RAW_CALLBACK: Callable[..., Any] | None = None
+
+
+class _HttpsKeepAlivePool:
+    """Thread-safe stdlib HTTPSConnection keep-alive pool keyed by (host, port)."""
+
+    def __init__(
+        self,
+        *,
+        max_per_host: int = _HTTP_POOL_MAX_PER_HOST,
+        idle_ttl: float = _HTTP_POOL_IDLE_TTL_SECONDS,
+    ) -> None:
+        self._max_per_host = max(1, int(max_per_host))
+        self._idle_ttl = max(1.0, float(idle_ttl))
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, int], deque[tuple[float, http.client.HTTPSConnection]]] = {}
+        self._ssl_ctx: ssl.SSLContext | None = None
+        self._stats = {"created": 0, "reused": 0, "retries": 0, "closed": 0}
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_ctx is None:
+            self._ssl_ctx = ssl.create_default_context()
+        return self._ssl_ctx
+
+    def _close_conn_quiet(self, conn: http.client.HTTPSConnection) -> None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        with self._lock:
+            self._stats["closed"] += 1
+
+    def acquire(self, host: str, port: int, timeout: float) -> tuple[http.client.HTTPSConnection, bool]:
+        key = (host, int(port))
+        now = time.monotonic()
+        stale: list[http.client.HTTPSConnection] = []
+        chosen: http.client.HTTPSConnection | None = None
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                ts, conn = bucket.pop()  # LIFO picks warmest socket first
+                if (now - ts) > self._idle_ttl or getattr(conn, "sock", None) is None:
+                    stale.append(conn)
+                    continue
+                chosen = conn
+                break
+        for sc in stale:
+            self._close_conn_quiet(sc)
+        if chosen is not None:
+            try:
+                if chosen.sock is not None:
+                    chosen.sock.settimeout(max(0.5, float(timeout)))
+                chosen.timeout = max(0.5, float(timeout))
+            except Exception:  # noqa: BLE001
+                self._close_conn_quiet(chosen)
+                chosen = None
+            else:
+                with self._lock:
+                    self._stats["reused"] += 1
+                return chosen, True
+        with self._lock:
+            self._stats["created"] += 1
+            ctx = self._get_ssl_context()
+        return http.client.HTTPSConnection(host, int(port), timeout=max(0.5, float(timeout)), context=ctx), False
+
+    def release(self, host: str, port: int, conn: http.client.HTTPSConnection) -> None:
+        if _SHUTDOWN_EVENT.is_set() or getattr(conn, "sock", None) is None:
+            self._close_conn_quiet(conn)
+            return
+        key = (host, int(port))
+        evict: list[http.client.HTTPSConnection] = []
+        with self._lock:
+            bucket = self._idle.setdefault(key, deque())
+            bucket.append((time.monotonic(), conn))
+            while len(bucket) > self._max_per_host:
+                _, old_conn = bucket.popleft()
+                evict.append(old_conn)
+        for old_conn in evict:
+            self._close_conn_quiet(old_conn)
+
+    def discard(self, conn: http.client.HTTPSConnection, *, is_retry: bool = False) -> None:
+        if is_retry:
+            with self._lock:
+                self._stats["retries"] += 1
+        self._close_conn_quiet(conn)
+
+    def close_all(self) -> None:
+        to_close: list[http.client.HTTPSConnection] = []
+        with self._lock:
+            for bucket in self._idle.values():
+                while bucket:
+                    _, conn = bucket.popleft()
+                    to_close.append(conn)
+            self._idle.clear()
+        for conn in to_close:
+            self._close_conn_quiet(conn)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._stats)
+
+
+_HTTP_POOL = _HttpsKeepAlivePool()
+
+
+def _parse_header_list(headers: list[str], body_len: int) -> dict[str, str]:
+    parsed: dict[str, str] = {
+        "User-Agent": ga._get_effective_user_agent(),
+        "Connection": "keep-alive",
+        "Accept-Encoding": "identity",
+        "Content-Length": str(body_len),
+    }
+    for raw_h in headers:
+        if ":" not in raw_h:
+            continue
+        k, v = raw_h.split(":", 1)
+        k = k.strip()
+        if not k or k.lower() in ("host", "content-length", "connection"):
+            continue
+        parsed[k] = v.strip()
+    return parsed
+
+
+def _pooled_stream_http_raw_callback(
+    url: str,
+    headers: list[str],
+    body: str,
+    timeout: int,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    stall_timeout: float | None = None,
+) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+    """Keep-alive HTTPSConnection replacement for per-turn curl subprocesses in mcp-serve."""
+    orig_cb = _ORIG_STREAM_HTTP_RAW_CALLBACK
+    proxy_url = ""
+    try:
+        proxy_url = ga._get_configured_proxy()
+    except Exception:  # noqa: BLE001
+        proxy_url = ""
+    parsed_url = urllib.parse.urlsplit(url)
+    if (proxy_url or parsed_url.scheme != "https" or not parsed_url.hostname) and orig_cb is not None:
+        return orig_cb(
+            url=url,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            on_frame=on_frame,
+            cancel_event=cancel_event,
+            stall_timeout=stall_timeout,
+        )
+
+    host = str(parsed_url.hostname or "")
+    port = int(parsed_url.port or 443)
+    target = (parsed_url.path or "/") + (f"?{parsed_url.query}" if parsed_url.query else "")
+    body_bytes = body.encode("utf-8")
+    req_headers = _parse_header_list(headers, len(body_bytes))
+
+    idle_timeout = max(1, int(timeout or ga._get_effective_stream_timeout()))
+    eff_idle = min(float(idle_timeout), max(0.2, float(stall_timeout))) if stall_timeout is not None else float(idle_timeout)
+    conn_to = float(min(ga._get_effective_connect_timeout(), idle_timeout))
+    retryable_exc = (
+        http.client.RemoteDisconnected,
+        http.client.BadStatusLine,
+        http.client.CannotSendRequest,
+        ConnectionResetError,
+        BrokenPipeError,
+        ssl.SSLError,
+        OSError,
+    )
+
+    conn: http.client.HTTPSConnection | None = None
+    resp: http.client.HTTPResponse | None = None
+    reused = False
+    http_status = ""
+    stderr_text = ""
+
+    for attempt in range(2):
+        if cancel_event is not None and cancel_event.is_set():
+            return "", "", [], False, "", True
+        conn, reused = _HTTP_POOL.acquire(host, port, conn_to)
+        try:
+            conn.request("POST", target, body=body_bytes, headers=req_headers)
+            resp = conn.getresponse()
+            http_status = str(resp.status)
+            break
+        except retryable_exc as exc:
+            stderr_text = f"{type(exc).__name__}: {exc}"
+            _HTTP_POOL.discard(conn, is_retry=(attempt == 0 and reused))
+            conn = None
+            resp = None
+            if reused and attempt == 0:
+                continue
+            # If TLS/socket fails before any bytes were sent, fall back seamlessly to curl if available
+            if orig_cb is not None and (cancel_event is None or not cancel_event.is_set()):
+                return orig_cb(
+                    url=url,
+                    headers=headers,
+                    body=body,
+                    timeout=timeout,
+                    on_frame=on_frame,
+                    cancel_event=cancel_event,
+                    stall_timeout=stall_timeout,
+                )
+            return "", "", [], False, stderr_text, False
+
+    if conn is None or resp is None:
+        return "", "", [], False, stderr_text or "HTTP connection failed", False
+
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    parser = ga.GraphQLArrayStreamParser()
+    raw_chunks: list[str] = []
+    items: list[dict[str, Any]] = []
+    timed_out = False
+    cancelled = False
+    read_failed = False
+    reached_eof = False
+    idle_deadline = time.monotonic() + eff_idle + (0.0 if stall_timeout is not None else 5.0)
+    read_fn = getattr(resp, "read1", resp.read)
+
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            rem = idle_deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(max(0.05, min(0.5, rem)))
+                except OSError:
+                    pass
+            try:
+                chunk = read_fn(65536)
+            except (socket.timeout, TimeoutError):
+                continue
+            except (http.client.IncompleteRead, OSError, ssl.SSLError) as exc:
+                if isinstance(exc, http.client.IncompleteRead) and exc.partial:
+                    text = decoder.decode(exc.partial, final=False)
+                    raw_chunks.append(text)
+                    for it in parser.push(text):
+                        items.append(it)
+                        if on_frame is not None and not ga._is_xsrf_400_frame(it):
+                            on_frame(ga.extract_frame_snapshot(it), it)
+                stderr_text = f"{type(exc).__name__}: {exc}"
+                read_failed = True
+                break
+            if not chunk:
+                reached_eof = True
+                break
+            idle_deadline = time.monotonic() + eff_idle
+            text = decoder.decode(chunk, final=False)
+            raw_chunks.append(text)
+            for it in parser.push(text):
+                items.append(it)
+                snap = ga.extract_frame_snapshot(it)
+                if on_frame is not None and not ga._is_xsrf_400_frame(it):
+                    on_frame(snap, it)
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+            if cancelled:
+                break
+        if not cancelled:
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                raw_chunks.append(tail)
+                for it in parser.push(tail):
+                    items.append(it)
+                    if on_frame is not None and not ga._is_xsrf_400_frame(it):
+                        on_frame(ga.extract_frame_snapshot(it), it)
+    finally:
+        will_close = bool(getattr(resp, "will_close", True))
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if reached_eof and not cancelled and not timed_out and not read_failed and not will_close and resp.isclosed():
+            _HTTP_POOL.release(host, port, conn)
+        else:
+            _HTTP_POOL.discard(conn)
+
+    body_text = "".join(raw_chunks)
+    if not items and body_text and not cancelled:
+        items = ga.decode_json_stream_items(body_text)
+        if on_frame is not None:
+            for it in items:
+                if not ga._is_xsrf_400_frame(it):
+                    on_frame(ga.extract_frame_snapshot(it), it)
+
+    # Seamless fallback to curl if Google rejects Python TLS/headers with 403/empty before returning any items
+    if (
+        orig_cb is not None
+        and not cancelled
+        and not timed_out
+        and not items
+        and http_status in ("403", "")
+    ):
+        return orig_cb(
+            url=url,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            on_frame=on_frame,
+            cancel_event=cancel_event,
+            stall_timeout=stall_timeout,
+        )
+    return http_status, body_text, items, timed_out, stderr_text, cancelled
+
+
+def _get_worker_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _WORKER_EXECUTOR
+    with _WORKER_POOL_LOCK:
+        if _WORKER_EXECUTOR is None:
+            _WORKER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=4,
+                thread_name_prefix="agx-mcp-worker",
+            )
+        return _WORKER_EXECUTOR
+
+
+def _has_active_inproc_tasks() -> bool:
+    with _INPROC_TASKS_LOCK:
+        return any(not entry["done"].is_set() for entry in _INPROC_TASKS.values())
+
+
+def _is_inproc_worker_alive(task_id: str, worker_token: str = "") -> bool:
+    with _INPROC_TASKS_LOCK:
+        entry = _INPROC_TASKS.get(task_id)
+        if entry is None:
+            return False
+        if worker_token and entry.get("token") != worker_token:
+            return False
+        return not entry["done"].is_set()
+
+
+def _get_inproc_done_event(task_id: str, worker_token: str = "") -> threading.Event | None:
+    with _INPROC_TASKS_LOCK:
+        entry = _INPROC_TASKS.get(task_id)
+        if entry is None:
+            return None
+        if worker_token and entry.get("token") != worker_token:
+            return None
+        return entry["done"]
+
+
+def _activate_mcp_runtime() -> None:
+    global _RUNTIME_ACTIVE, _ORIG_STREAM_HTTP_RAW_CALLBACK
+    with _RUNTIME_LOCK:
+        _SHUTDOWN_EVENT.clear()
+        if not _RUNTIME_ACTIVE:
+            _ORIG_STREAM_HTTP_RAW_CALLBACK = ga._stream_http_raw_callback
+            ga._stream_http_raw_callback = _pooled_stream_http_raw_callback
+            _RUNTIME_ACTIVE = True
+
+
+def _parse_synced_at_epoch(raw: Any) -> float | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            dt = datetime.datetime.strptime(s, fmt)
+            if fmt.endswith("Z"):
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _proactive_cdp_refresh_once() -> bool:
+    """Refresh CDP session cookies proactively while mcp-serve is idle (never races live turns)."""
+    if _SHUTDOWN_EVENT.is_set() or _has_active_inproc_tasks():
+        return False
+    interval = _get_cdp_refresh_interval_seconds()
+    if interval <= 0:
+        return False
+    try:
+        state = ga.load_state()
+    except Exception:  # noqa: BLE001
+        return False
+    src = state.get("cookie_source") if isinstance(state.get("cookie_source"), dict) else {}
+    if str(src.get("mode") or "").strip().lower() != "cdp":
+        return False
+    synced_ts = _parse_synced_at_epoch(state.get("synced_at"))
+    if synced_ts is not None and (time.time() - synced_ts) < (interval * 0.75):
+        return False
+    if not _AUTH_REFRESH_LOCK.acquire(blocking=False):
+        return False
+    try:
+        if _SHUTDOWN_EVENT.is_set() or _has_active_inproc_tasks():
+            return False
+        import cdp_cookie as _cdp
+
+        ok_ref, _new_ck, _new_st = _cdp.try_auto_refresh_from_cdp(state)
+        return bool(ok_ref)
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        _AUTH_REFRESH_LOCK.release()
+
+
+def _cdp_refresh_loop() -> None:
+    interval = _get_cdp_refresh_interval_seconds()
+    if interval <= 0:
+        return
+    # Initial check shortly after startup only if cached session is already stale;
+    # otherwise wake up every `interval` (or retry after 30s when busy).
+    next_wait = min(30.0, interval)
+    while not _SHUTDOWN_EVENT.wait(timeout=next_wait):
+        if _has_active_inproc_tasks():
+            next_wait = 30.0
+            continue
+        _proactive_cdp_refresh_once()
+        next_wait = max(30.0, _get_cdp_refresh_interval_seconds())
+
+
+def _start_proactive_cdp_refresh_thread() -> None:
+    global _CDP_REFRESH_THREAD
+    interval = _get_cdp_refresh_interval_seconds()
+    if interval <= 0:
+        return
+    with _CDP_REFRESH_LOCK:
+        if _CDP_REFRESH_THREAD is not None and _CDP_REFRESH_THREAD.is_alive():
+            return
+        t = threading.Thread(
+            target=_cdp_refresh_loop,
+            name="agx-cdp-refresh",
+            daemon=True,
+        )
+        _CDP_REFRESH_THREAD = t
+        t.start()
+
+
+def shutdown_mcp_runtime(*, join_timeout: float = 2.0) -> None:
+    """Cleanly stop in-process workers, CDP refresh daemon, and pooled HTTPS sockets."""
+    global _WORKER_EXECUTOR, _CDP_REFRESH_THREAD, _RUNTIME_ACTIVE, _ORIG_STREAM_HTTP_RAW_CALLBACK
+    _SHUTDOWN_EVENT.set()
+    with _INPROC_TASKS_LOCK:
+        for entry in _INPROC_TASKS.values():
+            if not entry["done"].is_set():
+                entry["cancel"].set()
+    with _CDP_REFRESH_LOCK:
+        refresh_t = _CDP_REFRESH_THREAD
+        _CDP_REFRESH_THREAD = None
+    if refresh_t is not None and refresh_t.is_alive() and refresh_t is not threading.current_thread():
+        refresh_t.join(timeout=max(0.1, float(join_timeout)))
+    with _WORKER_POOL_LOCK:
+        executor = _WORKER_EXECUTOR
+        _WORKER_EXECUTOR = None
+    if executor is not None:
+        try:
+            executor.shutdown(wait=True, cancel_futures=True)
+        except TypeError:
+            executor.shutdown(wait=True)
+    with _INPROC_TASKS_LOCK:
+        _INPROC_TASKS.clear()
+    _HTTP_POOL.close_all()
+    with _RUNTIME_LOCK:
+        if _RUNTIME_ACTIVE and _ORIG_STREAM_HTTP_RAW_CALLBACK is not None:
+            ga._stream_http_raw_callback = _ORIG_STREAM_HTTP_RAW_CALLBACK
+            _ORIG_STREAM_HTTP_RAW_CALLBACK = None
+        _RUNTIME_ACTIVE = False
+
+
+atexit.register(shutdown_mcp_runtime)
 
 _REDACT_KEYS = tuple(ga.GOOGLE_SESSION_COOKIE_KEYS) + ("X-Framework-XSRF-Token", "SNlM0e")
 _SENSITIVE_TEXT_RE = re.compile(
@@ -382,8 +904,10 @@ def _reconcile_task_unlocked(task_id: str, task: dict[str, Any]) -> dict[str, An
     pid = int(task.get("worker_pid") or 0)
     w_ct = int(task.get("worker_create_time") or 0)
     started_ts = float(task.get("round_started_ts") or 0.0)
+    if _is_inproc_worker_alive(task_id, str(task.get("worker_token") or "")):
+        return task
     # 给刚拉起的子进程短暂宽限期（2 秒），避免 spawn 瞬间误判
-    if pid > 1 and _is_expected_worker_alive(pid, task_id, w_ct):
+    if pid > 1 and pid != os.getpid() and _is_expected_worker_alive(pid, task_id, w_ct):
         return task
     if started_ts > 0 and (time.time() - started_ts) < 2.0:
         return task
@@ -463,7 +987,7 @@ def _cleanup_expired_tasks() -> None:
             continue
 
 
-def _spawn_detached_worker(task_id: str, worker_token: str) -> int:
+def _spawn_detached_subprocess(task_id: str, worker_token: str) -> int:
     """脱离当前进程组启动独立后台 Worker，不受父 stdio 进程组退出影响。"""
     script_path = ga.get_self_entrypoint_path()
     log_p = _task_log_path(task_id)
@@ -502,6 +1026,42 @@ def _spawn_detached_worker(task_id: str, worker_token: str) -> int:
         os.close(log_fd)
 
 
+def _run_inproc_worker(
+    task_id: str,
+    worker_token: str,
+    done_ev: threading.Event,
+    cancel_ev: threading.Event,
+) -> int:
+    try:
+        return _execute_task_round(task_id, worker_token, cancel_event=cancel_ev)
+    finally:
+        done_ev.set()
+
+
+def _spawn_detached_worker(task_id: str, worker_token: str) -> int:
+    """默认提交至进程内持久线程池（零子进程冷启动 + Event 即时唤醒）；设 AGX_MCP_DETACHED_WORKER=1 可切回独立子进程模式。"""
+    if os.environ.get("AGX_MCP_DETACHED_WORKER", "").strip().lower() in ("1", "true", "yes"):
+        return _spawn_detached_subprocess(task_id, worker_token)
+    _activate_mcp_runtime()
+    done_ev = threading.Event()
+    cancel_ev = threading.Event()
+    entry: dict[str, Any] = {
+        "token": worker_token,
+        "done": done_ev,
+        "cancel": cancel_ev,
+        "future": None,
+    }
+    with _INPROC_TASKS_LOCK:
+        # Prune already-finished entries to keep map bounded
+        stale_ids = [k for k, v in _INPROC_TASKS.items() if v["done"].is_set() and k != task_id]
+        for k in stale_ids[:-64]:
+            _INPROC_TASKS.pop(k, None)
+        _INPROC_TASKS[task_id] = entry
+    fut = _get_worker_executor().submit(_run_inproc_worker, task_id, worker_token, done_ev, cancel_ev)
+    entry["future"] = fut
+    return os.getpid()
+
+
 def _derive_terminal_status(ok: bool, prompts: list[dict[str, Any]], cancelled: bool) -> str:
     if cancelled:
         return "cancelled"
@@ -516,8 +1076,19 @@ def _derive_terminal_status(ok: bool, prompts: list[dict[str, Any]], cancelled: 
 
 def run_detached_worker(task_id: str, worker_token: str) -> int:
     """独立后台 Worker 入口（由 `agx _mcp-worker <task_id> <token>` 调用）。"""
+    return _execute_task_round(task_id, worker_token, cancel_event=_make_sigterm_cancel_event())
+
+
+def _execute_task_round(
+    task_id: str,
+    worker_token: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    """执行单轮后台 MCP 任务（供进程内线程池与独立子进程 Worker 共用）。"""
     tid = _validate_task_id(task_id)
-    cancel_event = _make_sigterm_cancel_event()
+    if cancel_event is None:
+        cancel_event = threading.Event()
 
     with _task_flock(tid):
         task = _read_task_unlocked(tid)
@@ -757,10 +1328,37 @@ def _make_sigterm_cancel_event() -> Any:
 
 
 def _wait_task_briefly(task_id: str, wait_seconds: float) -> dict[str, Any]:
-    """在安全上限内短暂等待任务收敛，兼顾短任务单次完成与长任务不超时。"""
-    cap = max(0.0, min(float(wait_seconds or 0.0), MAX_WAIT_SECONDS))
+    """在安全上限内短暂等待任务收敛：进程内任务使用 threading.Event 即时唤醒，独立子进程模式回退文件轮询。"""
+    cap = max(0.0, min(float(wait_seconds or 0.0), _get_max_wait_seconds()))
     deadline = time.monotonic() + cap
+    with _task_flock(task_id):
+        t = _read_task_unlocked(task_id)
+        if t is None:
+            raise ValueError(i18n.tr(f"未找到任务: {task_id}"))
+        t = _reconcile_task_unlocked(task_id, t)
+        tok = str(t.get("worker_token") or "")
+    if t.get("status") != "running":
+        _sync_relay_from_completed_task(t)
+        return t
+
+    done_ev = _get_inproc_done_event(task_id, tok)
+    if done_ev is not None:
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            done_ev.wait(timeout=rem)
+        with _task_flock(task_id):
+            t = _read_task_unlocked(task_id)
+            if t is None:
+                raise ValueError(i18n.tr(f"未找到任务: {task_id}"))
+            t = _reconcile_task_unlocked(task_id, t)
+        if t.get("status") != "running":
+            _sync_relay_from_completed_task(t)
+        return t
+
     while True:
+        if time.monotonic() >= deadline:
+            return t
+        time.sleep(min(0.4, max(0.05, deadline - time.monotonic())))
         with _task_flock(task_id):
             t = _read_task_unlocked(task_id)
             if t is None:
@@ -769,9 +1367,6 @@ def _wait_task_briefly(task_id: str, wait_seconds: float) -> dict[str, Any]:
         if t.get("status") != "running":
             _sync_relay_from_completed_task(t)
             return t
-        if time.monotonic() >= deadline:
-            return t
-        time.sleep(min(0.4, max(0.05, deadline - time.monotonic())))
 
 
 def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> dict[str, Any]:
@@ -881,10 +1476,11 @@ def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
             sync_error = _redact_diagnostic(str(exc))
     if not state.get("logged_in"):
         try:
-            ok_ref, new_ck, new_st = ga._try_auto_refresh_session(state)
-            if ok_ref and new_ck:
-                cookie_str, state = new_ck, new_st
-                sync_error = ""
+            with _AUTH_REFRESH_LOCK:
+                ok_ref, new_ck, new_st = ga._try_auto_refresh_session(state)
+                if ok_ref and new_ck:
+                    cookie_str, state = new_ck, new_st
+                    sync_error = ""
         except Exception:  # noqa: BLE001
             pass
     pool_summary = _build_mcp_account_pool_summary()
@@ -927,9 +1523,10 @@ def _load_auth_or_auto_refresh(*, sync_if_missing: bool = False) -> tuple[dict[s
         state = ga.perform_sync(allow_unauth=False, quiet=True)
     if not state.get("logged_in"):
         try:
-            ok_ref, new_ck, new_st = ga._try_auto_refresh_session(state)
-            if ok_ref and new_ck:
-                state, cookie_str = new_st, new_ck
+            with _AUTH_REFRESH_LOCK:
+                ok_ref, new_ck, new_st = ga._try_auto_refresh_session(state)
+                if ok_ref and new_ck:
+                    state, cookie_str = new_st, new_ck
         except Exception:  # noqa: BLE001
             pass
     if ap.has_pool_accounts():
@@ -1040,7 +1637,7 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
 
     def_to = ga._get_effective_stream_timeout()
     timeout_s = max(MIN_TIMEOUT_SECONDS, min(int(args.get("timeout", def_to) or def_to), MAX_TIMEOUT_SECONDS))
-    wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), MAX_WAIT_SECONDS))
+    wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), _get_max_wait_seconds()))
     conv_target = str(args.get("conversation") or "").strip()
 
     task_id = f"gt_{int(time.time())}_{uuid.uuid4().hex[:8]}"
@@ -1111,7 +1708,7 @@ def _tool_task_status(args: dict[str, Any]) -> dict[str, Any]:
         return {"count": len(items), "tasks": items}
 
     tid = _validate_task_id(raw_tid)
-    wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), MAX_WAIT_SECONDS))
+    wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), _get_max_wait_seconds()))
     max_chars = max(500, min(int(args.get("max_text_chars", 16000) or 16000), 60000))
     task = _wait_task_briefly(tid, wait_s)
     return _public_task_view(task, max_text_chars=max_chars)
@@ -1119,7 +1716,7 @@ def _tool_task_status(args: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
     tid = _validate_task_id(str(args.get("task_id") or ""))
-    wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), MAX_WAIT_SECONDS))
+    wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), _get_max_wait_seconds()))
 
     with _task_flock(tid):
         task = _read_task_unlocked(tid)
@@ -1515,8 +2112,9 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
     persist_model = bool(args.get("persist_model", True))
     enable_hook = args.get("relay_enabled")
     def_to = ga._get_effective_stream_timeout()
+    max_wait = _get_max_wait_seconds()
     timeout_s = max(MIN_TIMEOUT_SECONDS, min(int(args.get("timeout", def_to) or def_to), MAX_TIMEOUT_SECONDS))
-    wait_s = max(0.0, min(float(args.get("wait_seconds", 25.0) if args.get("wait_seconds") is not None else 25.0), MAX_WAIT_SECONDS))
+    wait_s = max(0.0, min(float(args.get("wait_seconds", max_wait) if args.get("wait_seconds") is not None else max_wait), max_wait))
 
     with _relay_flock(raw_sk) as sk:
         rel = _read_relay_unlocked(sk)
@@ -1533,7 +2131,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
                     if p_status == "running":
                         raise RuntimeError(
                             i18n.tr(
-                                f"当前会话上一轮任务 ({prev_tid}) 仍在云端运行中；请调用 agx_task_status(task_id='{prev_tid}', wait_seconds=25) 等待结果，或调用 agx_task_cancel 终止后再发新消息。"
+                                f"当前会话上一轮任务 ({prev_tid}) 仍在云端运行中；请调用 agx_task_status(task_id='{prev_tid}', wait_seconds={int(max_wait)}) 等待结果，或调用 agx_task_cancel 终止后再发新消息。"
                             )
                         )
                     if p_status in ("needs_approval", "needs_input"):
@@ -1679,7 +2277,13 @@ def _tool_task_cancel(args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(i18n.tr(f"未找到任务: {tid}"))
         pid = int(task.get("worker_pid") or 0)
         w_ct = int(task.get("worker_create_time") or 0)
-        if pid > 1 and _is_expected_worker_alive(pid, tid, w_ct):
+        tok = str(task.get("worker_token") or "")
+        with _INPROC_TASKS_LOCK:
+            inproc = _INPROC_TASKS.get(tid)
+            if inproc is not None and inproc.get("token") == tok and not inproc["done"].is_set():
+                inproc["cancel"].set()
+                killed = True
+        if not killed and pid > 1 and pid != os.getpid() and _is_expected_worker_alive(pid, tid, w_ct):
             try:
                 if hasattr(os, "getpgid"):
                     pgid = os.getpgid(pid)
@@ -1758,7 +2362,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：Agent 子模式（auto 按模型自动匹配：4 Carbon/Ultra 走 remy 云端 Agent，4 Neon/Hydrogen 走 chat 以启用 EXTENDED 高阶思考并支持空断流自动回退 remy；如需在非 Ultra 模型强制启用云端沙盒可显式传 remy）"},
                 "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "可选：传输通道"},
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台任务流式空闲超时秒数（默认 600，持续收到思考或正文期间自动续期）"},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：启动后短暂等待秒数（0 表示立即异步返回，>0 可让短任务一次拿结果）"},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 90, "default": 0, "description": "可选：启动后短暂等待秒数（0 表示立即异步返回，>0 可让短任务一次拿结果）"},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -1772,7 +2376,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "task_id": {"type": "string", "description": "可选：任务 ID；省略时列出近期任务摘要"},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：长轮询等待秒数（最多 25s）"},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 90, "default": 0, "description": "可选：长轮询等待秒数（默认上限 45s，可通过 AGX_MCP_MAX_WAIT_SECONDS 调至 90s）"},
                 "max_text_chars": {"type": "integer", "minimum": 500, "maximum": 60000, "default": 16000, "description": "返回正文最大字符数"},
             },
             "additionalProperties": False,
@@ -1796,7 +2400,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：覆盖 Agent 子模式"},
                 "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "可选：覆盖传输通道"},
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "description": "可选：覆盖本轮流式空闲超时秒数"},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：短暂等待秒数"},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 90, "default": 0, "description": "可选：短暂等待秒数"},
             },
             "required": ["task_id"],
             "additionalProperties": False,
@@ -1855,7 +2459,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "bind_conversation": {"type": "string", "description": "可选：绑定接续指定网页会话（c_xxx、URL 或分享短链）"},
                 "reset_context": {"type": "boolean", "default": False, "description": "可选：重置远端上下文并开启全新会话"},
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台流式空闲超时秒数"},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 25, "description": "同步等待秒数（默认 25s，短中任务单次调用直出回复）"},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 90, "default": 45, "description": "同步等待秒数（默认 45s，可通过 AGX_MCP_MAX_WAIT_SECONDS 调至 90s，短中任务单次调用直出回复）"},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -2041,27 +2645,32 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
 
 def serve_stdio() -> int:
     """运行标准 stdio JSON-RPC 2.0 MCP Server（严格保持 stdout 纯净）。"""
-    for raw_line in sys.stdin:
-        line = raw_line.lstrip("\ufeff").strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            _emit_jsonrpc({
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            })
-            continue
-        if isinstance(msg, list):
-            for item in msg:
-                if isinstance(item, dict):
-                    resp = _handle_jsonrpc_message(item)
-                    if resp is not None:
-                        _emit_jsonrpc(resp)
-        elif isinstance(msg, dict):
-            resp = _handle_jsonrpc_message(msg)
-            if resp is not None:
-                _emit_jsonrpc(resp)
+    _activate_mcp_runtime()
+    _start_proactive_cdp_refresh_thread()
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.lstrip("\ufeff").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _emit_jsonrpc({
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                })
+                continue
+            if isinstance(msg, list):
+                for item in msg:
+                    if isinstance(item, dict):
+                        resp = _handle_jsonrpc_message(item)
+                        if resp is not None:
+                            _emit_jsonrpc(resp)
+            elif isinstance(msg, dict):
+                resp = _handle_jsonrpc_message(msg)
+                if resp is not None:
+                    _emit_jsonrpc(resp)
+    finally:
+        shutdown_mcp_runtime()
     return 0
