@@ -530,6 +530,8 @@ FEATURE_MODE_MAP = {
     "remy": "FEATURE_MODE_REMY",
     "janus": "FEATURE_MODE_JANUS_REMY",
     "vesper": "FEATURE_MODE_VESPER",
+    "image": "FEATURE_MODE_IMAGE_GENERATION",
+    "image_gen": "FEATURE_MODE_IMAGE_GENERATION",
     "chat": "",
 }
 
@@ -3673,7 +3675,11 @@ def build_graphql_payloads(
     if norm_feature_key not in FEATURE_MODE_MAP:
         norm_feature_key = "remy" if bool(state.get("agent_supported", True)) else "chat"
     feature_enum = FEATURE_MODE_MAP[norm_feature_key]
-    is_agent_chat = bool(feature_enum)
+    is_agent_chat = feature_enum in (
+        "FEATURE_MODE_REMY",
+        "FEATURE_MODE_JANUS_REMY",
+        "FEATURE_MODE_VESPER",
+    )
 
     identifiers = build_identifiers(args, state)
     query_obj: dict[str, Any] = {"text": prompt, "isZeroStatePrompt": False}
@@ -4057,6 +4063,7 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
         "status_updates": [],
         "saw_code_execution": False,
         "saw_canned_error": False,
+        "generated_images": [],
     }
     top_errors = item.get("errors")
     if isinstance(top_errors, list):
@@ -4217,6 +4224,15 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(remy_state.get("modelThoughtSummary"), str):
                     _extract_thought_texts(remy_state["modelThoughtSummary"], snap["thoughts"], snap["thought_headers"])
             _extract_status_texts(su, snap["status_updates"])
+
+    try:
+        import image_gen as _ig
+
+        gen_imgs = _ig.extract_generated_images_from_response(resp, chosen)
+        if gen_imgs:
+            snap["generated_images"] = gen_imgs
+    except Exception:  # noqa: BLE001
+        pass
 
     return snap
 
@@ -4491,6 +4507,7 @@ def summarize_graphql_items(
     status_updates: list[str] = []
     saw_code_execution = False
     saw_canned_error = False
+    generated_images: list[dict[str, Any]] = []
 
     for item in items:
         snap = extract_frame_snapshot(item)
@@ -4525,6 +4542,23 @@ def summarize_graphql_items(
         for s in snap["status_updates"]:
             if s not in status_updates:
                 status_updates.append(s)
+        if snap.get("generated_images"):
+            try:
+                import image_gen as _ig
+
+                generated_images = _ig.merge_image_entries(generated_images, snap["generated_images"])
+            except Exception:  # noqa: BLE001
+                pass
+
+    if latest_text:
+        try:
+            import image_gen as _ig
+
+            md_imgs = _ig.extract_generated_images_from_markdown(latest_text)
+            if md_imgs:
+                generated_images = _ig.merge_image_entries(generated_images, md_imgs)
+        except Exception:  # noqa: BLE001
+            pass
 
     if conv_id and persist_conversation:
         raw_sf = str(state.get("_state_file") or "").strip()
@@ -4563,7 +4597,44 @@ def summarize_graphql_items(
         "status_updates": status_updates,
         "saw_code_execution": saw_code_execution,
         "saw_canned_error": saw_canned_error,
+        "generated_images": generated_images,
     }
+
+
+def _should_save_generated_images() -> bool:
+    try:
+        cfg = _load_user_cfg()
+        val = (cfg.get("ui") or {}).get("save_generated_images", True)
+        return bool(val)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _hydrate_summary_generated_images(
+    summary: dict[str, Any],
+    cookie_str: str,
+    state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Download/decode any captured generated images and attach clean metadata to summary."""
+    if not isinstance(summary, dict):
+        return summary
+    gen_imgs = summary.get("generated_images")
+    if not isinstance(gen_imgs, list) or not gen_imgs:
+        return summary
+    try:
+        import image_gen as _ig
+
+        au = str((state or {}).get("authuser") or "").strip()
+        summary["generated_images"] = _ig.materialize_generated_images(
+            gen_imgs,
+            cookie_str=cookie_str,
+            authuser=au,
+            conversation_id=str(summary.get("conversationId") or ""),
+            save_to_disk=_should_save_generated_images(),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return summary
 
 
 def _common_prefix_len(a: str, b: str) -> int:
@@ -5080,6 +5151,22 @@ def print_summary(
     elif render_source and markdown_mode != "raw":
         _emit_streamed_svg_cards(render_source, pal)
 
+    gen_imgs = summary.get("generated_images") or []
+    if gen_imgs:
+        print(pal.header(i18n.tr("生成图片:")))
+        for img in gen_imgs:
+            if not isinstance(img, dict):
+                continue
+            if img.get("path"):
+                dims = f"{img.get('width')}x{img.get('height')}" if img.get("width") and img.get("height") else ""
+                info = " · ".join(
+                    x for x in (str(img.get("mime_type") or ""), dims, f"{img.get('bytes')}B" if img.get("bytes") else "") if x
+                )
+                suffix = f" ({info})" if info else ""
+                print(f"  - {pal.ok(str(img['path']))}{pal.meta(suffix)}")
+            elif img.get("error"):
+                print(f"  - {pal.warn(str(img['error']))}")
+
     prompts = summary.get("interactive_prompts") or []
     if prompts:
         try:
@@ -5104,7 +5191,9 @@ def summary_is_failure(summary: dict[str, Any], http_status: str = "") -> bool:
         return True
     if not summary:
         return True
-    if summary.get("text") or summary.get("interactive_prompts"):
+    if summary.get("text") or summary.get("interactive_prompts") or any(
+        isinstance(im, dict) and (im.get("path") or im.get("bytes")) for im in (summary.get("generated_images") or [])
+    ):
         return False
     phases = summary.get("phases", [])
     if summary.get("errors") or summary.get("incomplete_stream"):
@@ -5203,7 +5292,11 @@ def _finalize_chat_turn(
                 })
             return 1
 
-        summary = _hydrate(summarize_graphql_items(collected_items, state, persist_conversation=persist_conversation))
+        summary = _hydrate_summary_generated_images(
+        _hydrate(summarize_graphql_items(collected_items, state, persist_conversation=persist_conversation)),
+        cookie_str,
+        state,
+    )
         live_printer.speed_tracker.finalize_with_text(str(summary.get("text") or ""))
         tel = live_printer.speed_tracker.snapshot(finished=True)
         summary["telemetry"] = tel
@@ -5268,7 +5361,11 @@ def _finalize_chat_turn(
             })
         return 1
 
-    summary = _hydrate(summarize_graphql_items(collected_items, state, persist_conversation=persist_conversation))
+    summary = _hydrate_summary_generated_images(
+        _hydrate(summarize_graphql_items(collected_items, state, persist_conversation=persist_conversation)),
+        cookie_str,
+        state,
+    )
     live_printer.speed_tracker.finalize_with_text(str(summary.get("text") or ""))
     tel = live_printer.speed_tracker.snapshot(finished=True)
     summary["telemetry"] = tel
@@ -6437,6 +6534,8 @@ def stream_gemini_turn(
 
         summary = summarize_graphql_items(items, local_state, persist_conversation=persist_conversation) if items else {}
         if summary and not cancelled:
+            summary = _hydrate_summary_generated_images(summary, cookie_str, local_state)
+        if summary and not cancelled:
             try:
                 import interactive_support as _isup
 
@@ -7056,6 +7155,8 @@ def stream_gemini_turn(
 
     summary = summarize_graphql_items(collected_items, local_state, persist_conversation=persist_conversation) if collected_items else {}
     if summary and not cancelled:
+        summary = _hydrate_summary_generated_images(summary, cookie_str, local_state)
+    if summary and not cancelled:
         try:
             import interactive_support as _isup
 
@@ -7075,7 +7176,7 @@ def stream_gemini_turn(
             )
         except Exception:  # noqa: BLE001
             pass
-    if summary and not saw_terminal and not cancelled and not (summary.get("text") or "").strip() and not summary.get("interactive_prompts"):
+    if summary and not saw_terminal and not cancelled and not (summary.get("text") or "").strip() and not summary.get("interactive_prompts") and not any(isinstance(im, dict) and (im.get("path") or im.get("bytes")) for im in (summary.get("generated_images") or [])):
         summary["incomplete_stream"] = True
     if summary:
         speed_tracker.finalize_with_text(str(summary.get("text") or ""))
@@ -9056,6 +9157,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
                     "status_updates": [],
                     "code_blocks": [],
                     "rendered_svgs": [],
+                    "generated_images": [],
                     "interactive_prompts": [],
                     "errors": [{"code": 400, "message": err_msg}],
                     "timed_out": False,
@@ -9287,6 +9389,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
                 if ("<svg" in raw_ans.lower() or "image/svg+xml" in raw_ans.lower())
                 else []
             ),
+            "generated_images": list(summary.get("generated_images") or []),
             "interactive_prompts": list(summary.get("interactive_prompts") or []),
             "errors": list(summary.get("errors") or []),
             "timed_out": bool(res.get("timed_out")),
@@ -10691,9 +10794,9 @@ def _add_chat_runtime_options(subparser: argparse.ArgumentParser) -> None:
     )
     subparser.add_argument(
         "--feature-mode",
-        choices=("auto", "remy", "janus", "vesper", "chat"),
+        choices=("auto", "remy", "janus", "vesper", "image", "image_gen", "chat"),
         default=None,
-        help="Agent 子模式 (auto 自动检测 / remy 标准沙盒 / janus / vesper / chat 普通网页对话)",
+        help="Agent 子模式 (auto 自动检测 / remy 标准沙盒 / janus / vesper / image|image_gen 图片生成 / chat 普通网页对话)",
     )
     subparser.add_argument(
         "-m",
@@ -10905,7 +11008,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_use.add_argument("--mode-id", default=None, help="默认 16 位十六进制 modeId（传 auto/clear 可清除）")
     p_use.add_argument("-e", "--effort", "--thinking-level", dest="effort", default=None, help="默认思考强度 (auto/low/medium/high/max)")
     p_use.add_argument("--mode", choices=("http", "webchannel"), default=None, help="默认传输模式")
-    p_use.add_argument("--feature-mode", choices=("auto", "remy", "janus", "vesper", "chat"), default=None, help="默认 Agent 子模式 (auto / remy / janus / vesper / chat)")
+    p_use.add_argument("--feature-mode", choices=("auto", "remy", "janus", "vesper", "image", "image_gen", "chat"), default=None, help="默认 Agent 子模式 (auto / remy / janus / vesper / image / image_gen / chat)")
     p_use.add_argument("--routing-variant-id", default=None, help="默认 routingVariantId")
     p_use.add_argument("--reset", action="store_true", help="恢复为内置默认配置")
     _add_color_option(p_use)

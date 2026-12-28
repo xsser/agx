@@ -32,6 +32,7 @@ MODULES = (
     "chrome_cookie.py",
     "i18n.py",
     "i18n_catalog.py",
+    "image_gen.py",
     "interactive_support.py",
     "mcp_http.py",
     "mcp_relay_agent.py",

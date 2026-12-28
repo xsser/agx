@@ -711,6 +711,8 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             cur["code_blocks"] = code_blocks
             if rendered_svgs_meta:
                 cur["rendered_svgs"] = rendered_svgs_meta
+            if summary.get("generated_images"):
+                cur["generated_images"] = list(summary["generated_images"])
             cur["interactive_prompts"] = prompts
             cur["errors"] = err_list
             cur["updated_at"] = _utc_now_iso()
@@ -808,6 +810,8 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         view["thoughts"] = list(task.get("thoughts") or [])[-12:]
         view["status_updates"] = list(task.get("status_updates") or [])[-12:]
         view["code_blocks"] = list(task.get("code_blocks") or [])
+        if task.get("generated_images"):
+            view["generated_images"] = list(task.get("generated_images") or [])
         view["interactive_prompts"] = list(task.get("interactive_prompts") or [])
         view["errors"] = list(task.get("errors") or [])
         if status == "needs_approval":
@@ -1755,7 +1759,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "conversation": {"type": "string", "description": "可选：续聊目标（c_xxx、网页 URL 或分享短链）"},
                 "model": {"type": "string", "description": "可选：模型代号（carbon / neon / hydrogen / auto），默认沿用 agx 全局配置"},
                 "effort": {"type": "string", "description": "可选：思考强度（auto / low / medium / high / max）"},
-                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：Agent 子模式（auto 按模型自动匹配：4 Carbon/Ultra 走 remy 云端 Agent，4 Neon/Hydrogen 走 chat 以启用 EXTENDED 高阶思考并支持空断流自动回退 remy；如需在非 Ultra 模型强制启用云端沙盒可显式传 remy）"},
+                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "image", "image_gen", "chat"], "description": "可选：Agent 子模式（auto 按模型自动匹配（image|image_gen 图片生成）：4 Carbon/Ultra 走 remy 云端 Agent，4 Neon/Hydrogen 走 chat 以启用 EXTENDED 高阶思考并支持空断流自动回退 remy；如需在非 Ultra 模型强制启用云端沙盒可显式传 remy）"},
                 "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "可选：传输通道"},
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台任务流式空闲超时秒数（默认 600，持续收到思考或正文期间自动续期）"},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：启动后短暂等待秒数（0 表示立即异步返回，>0 可让短任务一次拿结果）"},
@@ -1793,7 +1797,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "elicitation_index": {"type": "integer", "minimum": 1, "description": "按 1-based 编号选中推荐追问选项"},
                 "model": {"type": "string", "description": "可选：续聊时热切换模型代号（carbon / neon / hydrogen / auto）"},
                 "effort": {"type": "string", "description": "可选：续聊时覆盖思考强度（auto / low / medium / high / max）"},
-                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：覆盖 Agent 子模式"},
+                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "image", "image_gen", "chat"], "description": "可选：覆盖 Agent 子模式"},
                 "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "可选：覆盖传输通道"},
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "description": "可选：覆盖本轮流式空闲超时秒数"},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：短暂等待秒数"},
@@ -1825,7 +1829,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "session_key": {"type": "string", "default": "default", "description": "宿主会话标识（建议传当前宿主 conversationId，以实现按会话独立绑定上下文与模型）"},
                 "model": {"type": "string", "description": "可选：要切换的 MCP 模型（carbon / neon / hydrogen / auto / carbon-max / neon-xhigh 或 16 位 modeId）；省略时仅查询"},
                 "effort": {"type": "string", "description": "可选：要切换的思考强度（auto / low / medium / high / max）"},
-                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：Agent 子模式"},
+                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "image", "image_gen", "chat"], "description": "可选：Agent 子模式"},
                 "relay_enabled": {"type": "boolean", "description": "可选：开启(true)或关闭(false)当前宿主会话的 Subagent 自动转发钩子"},
                 "subagent_id": {"type": "string", "description": "可选：绑定负责本会话转发的常驻轻量 Subagent conversationId 以便后续轮次零开销复用"},
                 "reset_context": {"type": "boolean", "default": False, "description": "可选：清空已绑定的远端 conversation_id 以开启新上下文（保留当前所选模型）"},
@@ -1848,7 +1852,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "local_context": {"type": "string", "description": "可选：主 Agent 在本地工作区读取的相关代码片段、diff 或命令输出"},
                 "model": {"type": "string", "description": "可选：切换或覆盖本会话的 MCP 模型（carbon / neon / hydrogen / auto）"},
                 "effort": {"type": "string", "description": "可选：切换或覆盖思考强度（auto / low / medium / high / max）"},
-                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：Agent 子模式"},
+                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "image", "image_gen", "chat"], "description": "可选：Agent 子模式"},
                 "persist_model": {"type": "boolean", "default": True, "description": "若传了 model/effort，是否持久保存为该 session_key 后续轮次的默认 MCP 模型"},
                 "relay_enabled": {"type": "boolean", "description": "可选：同步更新该会话的持久转发开关状态"},
                 "subagent_id": {"type": "string", "description": "可选：记录执行本次转发的 Subagent conversationId，供宿主下一轮通过 send_message 复用"},
@@ -2008,6 +2012,14 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
                                     )
                     except Exception:  # noqa: BLE001
                         image_blocks = []
+                gen_imgs_meta = result_obj.get("generated_images")
+                if isinstance(gen_imgs_meta, list) and gen_imgs_meta:
+                    try:
+                        import image_gen as _ig
+
+                        image_blocks.extend(_ig.load_mcp_image_blocks(gen_imgs_meta))
+                    except Exception:  # noqa: BLE001
+                        pass
             content_list: list[dict[str, Any]] = [
                 {"type": "text", "text": json.dumps(result_obj, ensure_ascii=False, indent=2)},
                 *image_blocks,

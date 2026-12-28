@@ -32,6 +32,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "ui": {
         "lang": "auto",
         "svg_render": "auto",
+        "save_generated_images": True,
     },
     "auth": {
         "browser": "auto",
@@ -89,6 +90,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
 ENV_OVERRIDES: tuple[tuple[str, tuple[str, str], str], ...] = (
     ("AGX_LANG", ("ui", "lang"), "str"),
     ("AGX_SVG_RENDER", ("ui", "svg_render"), "str"),
+    ("AGX_SAVE_GENERATED_IMAGES", ("ui", "save_generated_images"), "bool"),
     ("AGX_BROWSER", ("auth", "browser"), "str"),
     ("AGX_BROWSER_PROFILE", ("auth", "profile"), "str"),
     ("AGX_AUTHUSER", ("auth", "authuser"), "str"),
@@ -229,8 +231,8 @@ def _validate_enum_constraints(dot_key: str, val_s: str) -> None:
         if low not in ("http", "webchannel"):
             raise ValueError("`defaults.mode` 仅支持: http, webchannel")
     elif dot_key == "defaults.feature_mode":
-        if low not in ("auto", "remy", "janus", "vesper", "chat", "standard", "none"):
-            raise ValueError("`defaults.feature_mode` 仅支持: auto, remy, janus, vesper, chat")
+        if low not in ("auto", "remy", "janus", "vesper", "image", "image_gen", "chat", "standard", "none"):
+            raise ValueError("`defaults.feature_mode` 仅支持: auto, remy, janus, vesper, image, image_gen, chat")
 
 
 def load_raw_disk_config() -> dict[str, Any]:
